@@ -10,8 +10,8 @@
 
 不想折腾环境的，直接下载绿色版，解压、双击就能用，电脑不用装 Python/Node 任何东西，用完删文件夹即彻底卸载（下载的东西都锁在包内）：
 
-- **绿色版（Windows，约 50MB）**：打开本仓库的 [`dist/` 目录](https://gitee.com/progxg/yb-subtitle-tool/tree/master/dist)，
-  点 `字幕工具-绿色版.zip` 下载（需登录 Gitee）；[Releases 页面](../../releases) 也有发布。
+- **绿色版（Windows，约 131MB）**：到 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases/latest) 下载 `yb-subtitle-tool-v1.0.0.zip`（国内打开可能稍慢，耐心等）；
+  [Gitee Releases](https://gitee.com/progxg/yb-subtitle-tool/releases) 也有发行版，但 Gitee 单文件上限 100MB，页面里给了 GitHub 的下载链接。
   下载后解压，进入文件夹即可用。**日常只双击「步骤2：一键抓字幕.bat」这一个按钮**——程序先自动试
   方案1 免 Cookie 直取字幕（B站走字幕接口，免登录、不下载音频、几秒出稿），出稿就结束、不用你管。
   只有视频没现成字幕时，黑窗口才让你选 `2`（配 Cookie 后重试，快）或 `3`（音频转写，慢）；
