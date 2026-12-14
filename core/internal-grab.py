@@ -1,0 +1,881 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+字幕提取工具（极简版）
+用法：把视频链接写到 步骤1：输入链接.txt 的第一行，双击 步骤2：一键抓字幕.bat。
+成品：文字稿生成在「输出」文件夹，文件名 = 20261213_视频标题_文字稿.txt（抓不到标题才退回视频ID），首行记录来源链接。
+     无字幕时会临时下载音频做语音识别，转写一结束就从磁盘删除（不进回收站），不留音频文件。
+"""
+import os
+import sys
+import re
+import glob
+import time
+import socket
+import shutil
+import subprocess
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
+LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
+OUT_DIR = os.path.join(BASE, "输出")
+TEMP_ROOT = os.path.join(BASE, "运行环境", "_tmp")         # 音频等临时文件统一放这里，用完即删
+AUDIO_DIR = os.path.join(TEMP_ROOT, "音频")                # 音频只是中间产物，不再单独留一个「音频」文件夹
+LOG_DIR = os.path.join(BASE, "日志")     # 只记成功：日期/平台/视频ID/完整网址，和专家那条线完全无关
+PY = sys.executable                       # 绿色版：这就是包内 python.exe，不碰系统的
+ENV_DIR = os.path.join(BASE, "runtime")
+NODE_EXE = os.path.join(ENV_DIR, "JS运行时", "node.exe")   # 包内自带 JS 运行时
+MODEL_DIR = os.path.join(BASE, "模型缓存")                 # 模型锁在包内，删文件夹即卸载
+TMP_DIR = TEMP_ROOT                                        # 原有临时文件区，和音频共用同一个地方
+os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs(AUDIO_DIR, exist_ok=True)
+os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(MODEL_DIR, exist_ok=True)
+os.makedirs(TMP_DIR, exist_ok=True)
+# 关键：把模型/临时/cache 全部指向包内，绝不外溢到用户电脑（保证删文件夹=彻底卸载）
+os.environ["HF_HOME"] = MODEL_DIR
+os.environ["HUGGINGFACE_HUB_CACHE"] = os.path.join(MODEL_DIR, "hub")
+os.environ["TMP"] = TMP_DIR
+os.environ["TEMP"] = TMP_DIR
+os.environ["TMPDIR"] = TMP_DIR
+os.environ["XDG_CACHE_HOME"] = os.path.join(MODEL_DIR, "cache")
+
+# 常见代理端口，哪个通用哪个（YouTube 需要）
+PROXY_PORTS = [10808, 7890, 10809, 1080, 2080, 1087, 20808]
+# Cookie：两个平台各一个文件夹，里面任意导出的文件按内容识别（不挑文件名）
+COOKIE_DIR = os.path.join(BASE, "Cookie")
+YT_COOKIE_DIR = COOKIE_DIR  # 两个平台共用同一个 Cookie 文件夹
+
+# 无字幕时的降级：下载音频 + 本地语音识别转文字（SenseVoice，免费离线）
+# SenseVoice 一个模型通吃 中/英/日/韩/粤，自动检测语言；非自回归架构，比 Whisper 快约 30 倍。
+# int8 模型约 237MB，比原来的 Whisper small(461MB) 还小；配合 Silero VAD 切段生成时间戳。
+SENSEVOICE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+SENSEVOICE_DIRNAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"  # 本地目录名（不含作者前缀）
+VAD_REPO = "onnx-community/silero-vad"
+
+# 反爬对抗：YouTube 客户端指纹轮换。一个身份被拒就换下一个，不靠干等。
+# None = 默认 web（字幕最全）；后面依次是移动端/浏览器/安卓/电视端的不同 API 指纹。
+PLAYER_CLIENTS = [None, "web_safari", "mweb", "android", "tv"]
+
+# 绿色版：JS 运行时只用包内自带的 node.exe，绝不探测/依赖用户电脑装没装。
+# yt-dlp 解 YouTube 新版播放器的 JS challenge 必需它，否则报 "The page needs to be reloaded"。
+def find_js_runtime():
+    if os.path.isfile(NODE_EXE):
+        return NODE_EXE          # 传绝对路径，yt-dlp 用 "node:路径" 格式调用
+    return None
+JS_RUNTIME = find_js_runtime()
+
+
+def js_runtime_arg():
+    """返回 yt-dlp --js-runtimes 的参数值；包内 node 用 node:绝对路径 格式。"""
+    if not JS_RUNTIME:
+        return None
+    return "node:" + JS_RUNTIME if os.path.isabs(JS_RUNTIME) else JS_RUNTIME
+
+
+def get_proxy():
+    for port in PROXY_PORTS:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.25)
+        try:
+            ok = s.connect_ex(("127.0.0.1", port)) == 0
+        except Exception:
+            ok = False
+        finally:
+            s.close()
+        if ok:
+            return "socks5://127.0.0.1:%d" % port
+    return None
+
+
+def find_cookie(folder, platform="bilibili"):
+    """在统一 Cookie 文件夹里按文件内容识别平台：B站认 bilibili 域名/SESSDATA，
+    YouTube 认 youtube 域名/SAPISID 等。用户导出后原样丢进来，不用改名、不用分文件夹。"""
+    if not os.path.isdir(folder):
+        return None
+    if platform == "youtube":
+        keys = ("youtube.com", "SAPISID", "LOGIN_INFO", "VISITOR_INFO1_LIVE")
+    else:
+        keys = ("bilibili.com", "SESSDATA", "DedeUserID", "bili_jct")
+    files = [p for p in glob.glob(os.path.join(folder, "*"))
+             if os.path.isfile(p) and "说明" not in os.path.basename(p)]
+    files.sort(key=lambda p: 0 if "cookie" in os.path.basename(p).lower() else 1)
+    for f in files:
+        try:
+            with open(f, "r", encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(65536)
+        except Exception:
+            continue
+        if "Netscape HTTP Cookie File" not in head:
+            continue
+        if any(k.lower() in head.lower() for k in keys):
+            return f
+    return None
+
+
+def check_cookie(path, platform="bilibili"):
+    """只在 Cookie 失效时给提醒；正常则静默。
+    返回 None=正常（不打扰）；返回字符串=失效原因（需提醒重导）。
+    B站认 SESSDATA；YouTube 认 SAPISID/HSID/SSID/LOGIN_INFO 任一登录凭证。"""
+    keys = ("SESSDATA",) if platform == "bilibili" else ("SAPISID", "HSID", "SSID", "LOGIN_INFO")
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("#") or not line.strip():
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 7 or parts[5] not in keys:
+                    continue
+                try:
+                    exp = int(parts[4])  # Netscape 第5列=过期时间戳
+                except Exception:
+                    exp = 0
+                if exp == 0:
+                    return "登录凭证是会话级的，容易失效"
+                if exp < time.time():
+                    d = time.strftime("%Y-%m-%d", time.localtime(exp))
+                    return "登录凭证已于 %s 过期" % d
+                return None  # 未过期，正常，静默
+    except Exception:
+        pass
+    return ("没找到登录凭证 SESSDATA，可能导出不全或未登录" if platform == "bilibili"
+            else "没找到 YouTube 登录凭证（SAPISID/HSID 等），可能导出时未登录或导出不全")
+
+
+def clean_url(url):
+    """去掉链接末尾的追踪参数（vd_source/spm_id_from/trackid/si/t 等），
+    只留能打开视频的干净链接。保留有用的：B站 p（分P）、YouTube v/list。
+    抓取和写入都用这个干净链接，不影响视频定位，也不会泄露来源/设备标识。"""
+    if not url:
+        return url
+    s = str(url).strip()
+    try:
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(s)
+        if not parts.scheme or not parts.netloc:
+            return s  # 裸 BV 号 / 视频ID，原样
+        host = parts.netloc.lower()
+        keep = {}
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if ("bilibili.com" in host or "b23.tv" in host) and k == "p":
+                keep[k] = v
+            elif ("youtube.com" in host or "youtu.be" in host) and k in ("v", "list"):
+                keep[k] = v
+        return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                           urlencode(keep), ""))  # fragment(#...)也去掉
+    except Exception:
+        return s
+
+
+def read_link():
+    """读第一行有效链接；# 开头的说明行和空行自动跳过，方便包里带占位提示。
+    顺手清掉追踪参数，写进文字稿/日志的都是干净链接。"""
+    if not os.path.exists(LINK_FILE):
+        return ""
+    with open(LINK_FILE, "r", encoding="utf-8-sig", errors="replace") as f:
+        for line in f:
+            line = line.strip().strip('"').strip("'").strip()
+            if line and not line.startswith("#") and ("://" in line or "youtu.be" in line or "BV" in line):
+                return clean_url(line)
+    return ""
+
+
+def detect_platform(url):
+    u = url.lower()
+    if "youtube.com" in u or "youtu.be" in u:
+        return "youtube"
+    if "bilibili.com" in u or "b23.tv" in u:
+        return "bilibili"
+    return None
+
+
+def extract_id(url, platform):
+    if platform == "youtube":
+        m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url)
+        return m.group(1) if m else "unknown"
+    m = re.search(r"(BV[0-9A-Za-z]{10})", url)
+    return m.group(1) if m else "unknown"
+
+
+def safe_title(title, fallback=""):
+    """把视频标题清洗成安全的文件名片段。
+    白名单：中英文、数字、空格 + 少量日常标点（逗号/句号/感叹号/问号/顿号/分号/
+    冒号/括号/引号/书名号等）；其余符号（Windows 非法字符、emoji、夸张装饰符）
+    一律替换为空格，连续空格压成一个，首尾不留空格，最后限长。
+    清洗后为空就用 fallback（视频ID）。标题只影响文件名，绝不影响出稿。"""
+    if not title:
+        return fallback
+    s = str(title).strip()
+    # 不在白名单里的字符（含 \ / : * ? " < > | 等非法字符、emoji）→ 空格
+    s = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff\s,.'!\-，。！？、；：（）《》【】“”‘’]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ._")   # 压缩空白、去首尾空格/点/下划线
+    s = s[:60].rstrip(" ._")                  # 限长，避免路径过长
+    return s or fallback
+
+
+def fetch_title(url, common):
+    """抓字幕时用同一次 yt-dlp 请求顺带拿标题（--print），失败返回空串。
+    这里只是锦上添花：拿不到就由调用方回退到视频ID，绝不影响出稿。"""
+    try:
+        cmd = [PY, "-m", "yt_dlp", "--print", "%(title)s",
+               "--skip-download", "--no-warnings", "--sleep-requests", "1"]
+        jsa = js_runtime_arg()
+        if jsa:
+            cmd += ["--js-runtimes", jsa]
+        cmd += common + [url]
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        r = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env, timeout=25)
+        for line in (r.stdout or "").splitlines():
+            line = line.strip()
+            if line and "ERROR" not in line.upper():
+                return line
+    except Exception:
+        pass
+    return ""
+
+
+def srt_to_txt(srt_path, txt_path, url=""):
+    """字幕转 [时间戳] 文字，逐句去重；首行记录来源链接。"""
+    with open(srt_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        raw = f.read()
+    raw = raw.replace("\r", "")
+    raw = re.sub(r"^WEBVTT.*?\n", "", raw, flags=re.MULTILINE)
+    blocks = re.split(r"\n\s*\n", raw)
+    lines_out = []
+    last_text = ""
+    for block in blocks:
+        b_lines = [x.strip() for x in block.split("\n") if x.strip()]
+        if not b_lines:
+            continue
+        time_idx = None
+        for i, ln in enumerate(b_lines):
+            if "-->" in ln:
+                time_idx = i
+                break
+        if time_idx is None:
+            continue
+        time_str = b_lines[time_idx].split("-->")[0].strip()
+        ts = re.sub(r"[,.](\d+)$", "", time_str)
+        if len(ts) >= 8:
+            ts = ts[:8]
+        text_lines = b_lines[time_idx + 1:]
+        text = " ".join(re.sub(r"<[^>]+>", "", t) for t in text_lines)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            continue
+        if last_text and text.startswith(last_text):
+            text = text[len(last_text):].strip()
+        if not text or text == last_text:
+            continue
+        last_text = text
+        lines_out.append("[%s] %s" % (ts, text))
+    header = "视频链接：%s\n\n" % url if url else ""
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(lines_out))
+    return len(lines_out)
+
+
+def clean_tmp():
+    """只删本目录的字幕中间文件；音频由 remove_audio 单独处理。"""
+    for ext in ("*.srt", "*.vtt", "*.ass", "*.json3"):
+        for p in glob.glob(os.path.join(BASE, ext)):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def remove_audio(audio_path):
+    """把这次下载的音频直接从磁盘删掉（os.remove = 永久删除，不进回收站）。
+    顺带清掉 yt-dlp 可能残留的 .part/.ytdl 碎片。失败也不影响主流程出稿。"""
+    if not audio_path:
+        return
+    stem = os.path.splitext(os.path.basename(audio_path))[0]
+    for p in glob.glob(os.path.join(AUDIO_DIR, stem + ".*")):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+
+
+def get_subs():
+    subs = []
+    for ext in ("*.srt", "*.vtt"):
+        subs += glob.glob(os.path.join(BASE, ext))
+    return subs
+
+
+def is_hard_failure(out):
+    """视频本身的硬故障？只有这些"换一百个指纹也没用"，才停止轮换。
+    机器人验证/限流/网络抖动值得换指纹试；但 DRM / 拿不到格式 / 视频不可见是硬故障，
+    换什么身份都拿不到，白等 5 次只会更慢。"""
+    low = out.lower()
+    # 注意：只有"内容真没了"才算硬故障。format not available / video unavailable 不算——
+    # 它们常由失效 Cookie 或出口 IP 引起，换指纹/重导 Cookie/换节点可能解决，且音频降级也值得一试。
+    return ("this video does not exist" in low or "video has been removed" in low
+            or "account has been terminated" in low)
+
+
+def build_sub_cmd(url, common, client):
+    """构造抓字幕命令。client 为 None 时用默认 web 指纹，否则切换 YouTube 客户端指纹。"""
+    cmd = [PY, "-m", "yt_dlp"] + list(common)
+    # 包内 JS 运行时解新版播放器的 challenge（关键：否则报 page needs to be reloaded）
+    jsa = js_runtime_arg()
+    if jsa:
+        cmd += ["--js-runtimes", jsa]
+    if client:
+        cmd += ["--extractor-args", "youtube:player_client=" + client]
+    cmd += ["--skip-download", "--write-subs", "--write-auto-subs",
+            "--sub-langs", "zh-Hans,zh-CN,zh,en", "--sub-format", "vtt/best",
+            "--sleep-requests", "1", "-o", os.path.join(BASE, "tmp.%(ext)s"), url]
+    return cmd
+
+
+def run(cmd):
+    print("\n>>> 正在请求，请稍候 ...")
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    r = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=env)
+    # yt-dlp 的"无字幕/限流/区域限制"等关键信息可能在 stdout 也可能在 stderr，合并保留
+    r.all_output = (r.stdout or "") + "\n" + (r.stderr or "")
+    return r
+
+
+def diagnose(out, platform):
+    """按平台 + yt-dlp 真实输出判断原因。B站话术绝不出现在 YouTube，反之亦然。
+    返回 (提示文字, 是否确实无字幕轨)：第二个值决定能否降级到语音识别。"""
+    low = out.lower()
+    # 抽取原始 ERROR 行，附在提示后，方便截图排查
+    raw_error = ""
+    for ln in out.splitlines():
+        if "error:" in ln.lower():
+            raw_error = ln.strip()[:170]
+            break
+
+    def tip(msg):
+        return msg + ("\n  原始报错：" + raw_error if raw_error else "")
+
+    # ---- 平台通用原因（先判，别被平台专属话术误伤）----
+    # 无字幕轨：明确没字幕，去降级语音识别
+    if "no subtitles" in low or "no subtitles for the requested languages" in low:
+        return tip("这个视频本身没有可用的字幕轨，改用语音识别从音频转文字。"), True
+    # Cookie 被浏览器轮换/失效：yt-dlp 明确警告，这是"video unavailable"的常见真因
+    if "cookies are no longer valid" in low or ("cookies" in low and "rotated" in low) \
+            or ("cookies" in low and ("expired" in low or "invalid" in low)):
+        which = "Cookie"
+        return tip("登录 Cookie 已失效（浏览器把它轮换/刷新了，文件里的旧日期看着没过期也没用）。"
+                   "请去已登录的页面用插件重新导出，原样放进「%s」文件夹覆盖，再重跑。" % which), True
+    # 地区限制
+    if "not available in your country" in low or "georestrict" in low:
+        return "这个视频有地区限制，当前网络访问不了，换个地区的节点再试。", True
+    # 限流
+    if "429" in low or "too many requests" in low:
+        return "被网站限流了，稍等几分钟再试，或换个时间。", True
+    # 视频不可见（unavailable 很可能仍是 Cookie/IP 问题，仍尝试音频降级）
+    if "private video" in low or "video is private" in low or "removed" in low:
+        return "视频已删除或设为私密。", False
+    if "video is unavailable" in low or "video unavailable" in low:
+        return ("视频在当前网络/Cookie 下不可用（多为代理 IP 或登录态问题）。"
+                "建议换一个代理节点、或重新导出 Cookie；下面仍尝试从音频转文字。" if platform == "youtube"
+                else "视频不可访问，建议重新导出 Cookie 再试。"), True
+    # 网络 / 代理
+    if "unable to download" in low or "connection" in low or "timed out" in low or "ssl" in low:
+        return ("网络请求失败，YouTube 请检查代理是否开启、或换个节点重试。" if platform == "youtube"
+                else "网络请求失败，检查网络后重试。"), True
+
+    # ---- YouTube 专属 ----
+    if platform == "youtube":
+        # 反爬机器人验证：IP 信誉问题。已自动轮换过全部客户端指纹仍失败才走到这里。
+        if "sign in to confirm" in low or "not a bot" in low:
+            return tip("YouTube 判定当前请求是机器人，已自动换过 5 种客户端身份仍被拦。"
+                       "按顺序试：① 先确认已在「Cookie」文件夹放了登录 Cookie（最有效，见使用说明）；"
+                       "② 仍不行就换一个代理节点（尽量选住宅/家宽 IP）或换网络；"
+                       "③ 实在不行手动复制视频字幕粘给 AI 分析，一样能用。"), False
+        if "drm" in low or "protected" in low:
+            return tip("这个视频受版权保护（DRM 加密），字幕和音频都被锁住，任何工具都拿不到——换节点、重跑、加 Cookie 都没用。"
+                       "只能手动复制视频上显示的字幕，或自己听写，再粘给 AI 分析。"), False
+        if "requested format is not available" in low or "format is not available" in low:
+            return tip("当前客户端没拿到可用格式（常由失效 Cookie 或出口 IP 引起，不是视频没了）。"
+                       "下面尝试从音频转文字；若仍失败，请重新导出 Cookie 或换代理节点。"), True
+        if "members only" in low or "premium member" in low or "join this channel" in low:
+            return tip("这是 YouTube 频道会员专属视频，需要该频道会员权限才能抓到。"), False
+        if "page needs to be reloaded" in low or "unplayable" in low:
+            return tip("YouTube 新版播放器要解 JS 校验，但包内的 JavaScript 运行时没找到。"
+                       "请确认 runtime\\JS运行时\\node.exe 这个文件还在，别单独删它。"), False
+        return tip("YouTube 抓字幕失败，可把黑窗口截图发来排查。"), False
+
+    # ---- B站 专属 ----
+    if "sign in to confirm" in low or "members only" in low or "premium member" in low:
+        return tip("该视频需要登录或大会员。可试：重新导出 Cookie 放进「Cookie」文件夹；仍不行则该内容需会员。"), False
+    return tip("B站抓字幕失败，可把黑窗口截图发来排查。"), True
+
+
+def fmt_time(sec):
+    """秒 -> HH:MM:SS 时间戳。"""
+    sec = int(sec)
+    return "%02d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
+
+
+def write_success_log(url, platform, vid, n, via_asr=False):
+    """只在成功出稿后记一行，存到「日志」文件夹。这是工具自己的成功清单，
+    与专家/分析产品无任何关系。同一视频重复抓会保留多条历史记录。"""
+    try:
+        when = time.strftime("%Y-%m-%d %H:%M:%S")
+        plat = "YouTube" if platform == "youtube" else "B站"
+        way = "语音识别" if via_asr else "现成字幕"
+        line = "%s | %s | %s | %s句 | %s | %s\n" % (when, plat, vid, n, way, url)
+        fp = os.path.join(LOG_DIR, "成功记录.txt")
+        with open(fp, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass  # 日志失败绝不影响主流程出稿
+
+
+def download_audio(url, common, stem):
+    """下载原始音频流（bestaudio，免 ffmpeg）到临时区，与文字稿同名。返回路径或 None。音频用完即删。"""
+    cmd = [PY, "-m", "yt_dlp", "-f", "bestaudio/best"] + common
+    jsa = js_runtime_arg()
+    if jsa:
+        cmd += ["--js-runtimes", jsa]
+    cmd += ["--sleep-requests", "2", "-o", os.path.join(AUDIO_DIR, stem + ".%(ext)s"), url]
+    # 音频下载让 yt-dlp 的原生进度条直接打到黑窗口：百分比/速度/剩余时间实时刷新，
+    # 用户一眼看出在走进度而不是卡死。这里刻意不捕获输出（capture_output 会把进度条吞掉），
+    # 也不强制 PYTHONIOENCODING（Windows 控制台用本地编码，强制 utf-8 反而让中文文件名乱码）。
+    # 抓字幕仍用 run() 捕获输出做诊断，两者互不影响。
+    print("\n>>> 正在下载音频，下方进度条会实时刷新（百分比 / 速度 / 剩余时间）...")
+    subprocess.run(cmd, cwd=BASE)
+    files = [p for p in glob.glob(os.path.join(AUDIO_DIR, stem + ".*"))
+             if not p.endswith((".part", ".ytdl"))]
+    if not files:
+        # 下载失败：清掉可能残留的 .part，不留半个文件
+        for p in glob.glob(os.path.join(AUDIO_DIR, stem + ".*")):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    return files[0] if files else None
+
+
+def asr_model_paths():
+    """返回 SenseVoice / VAD 模型的包内路径字典（不检查是否存在）。"""
+    sv_dir = os.path.join(MODEL_DIR, "SenseVoice", SENSEVOICE_DIRNAME)
+    vad_dir = os.path.join(MODEL_DIR, "SenseVoice", "vad", "onnx")
+    return {
+        "model": os.path.join(sv_dir, "model.int8.onnx"),
+        "tokens": os.path.join(sv_dir, "tokens.txt"),
+        "vad": os.path.join(vad_dir, "model.onnx"),
+    }
+
+
+def ensure_asr_components():
+    """绿色版：确保语音识别所需组件齐全（Python 库 + 模型）。只需联网一次，之后离线可用。
+    - Python 库：sherpa-onnx / onnxruntime / numpy / av，装到包内 site-packages。
+    - 模型：SenseVoice int8(约237MB) + Silero VAD(约2MB)，下到包内「模型缓存」。
+    用国内镜像，缓存全锁在包内，删文件夹即彻底卸载。返回是否就绪。"""
+    # 1) 检查 Python 库
+    try:
+        import sherpa_onnx  # noqa: F401
+        import av  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError:
+        print("\n【首次使用语音识别】这个视频没有现成字幕，工具正在自动安装识别组件（只需一次）...")
+        print("  安装到本工具包内，不写进你的电脑；用国内镜像，请耐心等几分钟。")
+        cmd = [PY, "-m", "pip", "install", "sherpa-onnx",
+               "-i", "https://pypi.tuna.tsinghua.edu.cn/simple",
+               "--no-cache-dir", "--disable-pip-version-check"]
+        env = os.environ.copy()
+        env["TMP"] = TMP_DIR
+        env["TEMP"] = TMP_DIR
+        env["TMPDIR"] = TMP_DIR
+        try:
+            r = subprocess.run(cmd, cwd=BASE, env=env)
+            if r.returncode != 0:
+                print("  组件安装失败，请检查网络后重新双击本工具。")
+                return False
+        except Exception as e:
+            print("  组件安装出错：", str(e)[:150])
+            return False
+
+    # 2) 检查/下载模型（核心就 3 个文件：model / tokens / vad）
+    paths = asr_model_paths()
+    missing = [k for k, p in paths.items()
+               if not (os.path.isfile(p) and os.path.getsize(p) > 1000)]
+    if not missing:
+        return True
+    print("\n【首次使用语音识别】正在下载识别模型（约240MB，只需一次，之后永久离线）...")
+    print("  存到包内「模型缓存」文件夹，不会写到你电脑别的地方，请耐心等。")
+    try:
+        os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+        os.environ["HF_HUB_DISABLE_XET"] = "1"
+        from huggingface_hub import hf_hub_download
+        if "tokens" in missing or "model" in missing:
+            sv_dir = os.path.join(MODEL_DIR, "SenseVoice", SENSEVOICE_DIRNAME)
+            hf_hub_download(repo_id=SENSEVOICE_REPO, filename="tokens.txt", local_dir=sv_dir)
+            hf_hub_download(repo_id=SENSEVOICE_REPO, filename="model.int8.onnx", local_dir=sv_dir)
+        if "vad" in missing:
+            vad_dir = os.path.join(MODEL_DIR, "SenseVoice", "vad")
+            hf_hub_download(repo_id=VAD_REPO, filename="onnx/model.onnx", local_dir=vad_dir)
+        print("  模型下载完成。")
+        return True
+    except Exception as e:
+        print("  模型下载失败：", str(e)[:150])
+        print("  请检查网络后重新双击本工具，会自动续传。")
+        return False
+
+
+def audio_duration(path):
+    """读音频总时长（秒），用于算进度。用包内 PyAV，零额外依赖；读不到返回 None。"""
+    try:
+        import av
+        with av.open(path) as c:
+            if c.duration:
+                return float(c.duration) / float(av.time_base)
+    except Exception:
+        return None
+    return None
+
+
+def fmt_elapsed(sec):
+    """秒 -> 时长文字，带汉字，避免只看数字。"""
+    sec = max(0, int(sec))
+    h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
+    if h:
+        return "%d时%02d分%02d秒" % (h, m, s)
+    if m:
+        return "%d分%02d秒" % (m, s)
+    return "%d秒" % s
+
+
+def transcribe_audio(audio_path, txt_path, url):
+    """用 sherpa-onnx + SenseVoice 本地转写，生成与字幕稿同格式的文字稿。返回句数或 None。
+    流程：Silero VAD 把长音频按静音切成语音段 -> 每段送 SenseVoice 识别（非自回归，快约30倍）
+          -> 用段起点做 [HH:MM:SS] 时间戳。中/英/日/韩/粤同一个模型、自动检测。"""
+    if not ensure_asr_components():
+        return None
+    try:
+        import av
+        import numpy as np
+        import sherpa_onnx
+    except ImportError:
+        print("  识别组件仍不可用，本次跳过。")
+        return None
+    paths = asr_model_paths()
+    print("\n【本地语音识别】模型已就绪，开始转写（SenseVoice，通常比视频播放还快）...")
+
+    # ---- 1) 读音频：统一重采样到 16kHz 单声道 float32（SenseVoice 的固定输入格式）----
+    try:
+        with av.open(audio_path) as container:
+            stream = container.streams.audio[0]
+            src_sr = stream.rate
+            resampler = av.audio.resampler.AudioResampler(
+                format="fltp", layout="mono", rate=16000)
+            chunks = []
+            for frame in container.decode(audio=0):
+                out = resampler.resample(frame)
+                if not isinstance(out, list):
+                    out = [out]
+                for f in out:
+                    arr = f.to_ndarray()
+                    if arr.ndim > 1:
+                        arr = arr.reshape(-1)
+                    chunks.append(arr)
+            tail_frames = resampler.resample(None)
+            if tail_frames:
+                if not isinstance(tail_frames, list):
+                    tail_frames = [tail_frames]
+                for f in tail_frames:
+                    arr = f.to_ndarray()
+                    chunks.append(arr.reshape(-1) if arr.ndim > 1 else arr)
+            audio = np.concatenate(chunks).astype("float32") if chunks else np.array([], dtype="float32")
+        sr = 16000
+        total = len(audio) / float(sr)
+        if total <= 0:
+            print("  音频是空的，跳过识别。")
+            return None
+    except Exception as e:
+        print("  读取音频失败：", str(e)[:150])
+        return None
+
+    # ---- 2) 建识别器 + VAD ----
+    try:
+        recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=paths["model"], tokens=paths["tokens"],
+            num_threads=4, use_itn=True, language="auto", debug=False)
+        vc = sherpa_onnx.VadModelConfig()
+        vc.sample_rate = sr
+        vc.silero_vad.model = paths["vad"]
+        vc.silero_vad.threshold = 0.5
+        vc.silero_vad.min_silence_duration = 0.4
+        vc.silero_vad.min_speech_duration = 0.3
+        vc.silero_vad.max_speech_duration = 15
+        vc.silero_vad.window_size = 512
+        vc.num_threads = 4
+        vad = sherpa_onnx.VoiceActivityDetector(vc, buffer_size_in_seconds=15)
+    except Exception as e:
+        print("  识别引擎加载失败：", str(e)[:150])
+        return None
+
+    # ---- 3) 进度显示（沿用原来的 已用时/百分比/预计剩余 一行刷新）----
+    t0 = time.time()
+    last_draw = 0.0
+
+    def draw_progress(done_sec, force=False):
+        nonlocal last_draw
+        now = time.time()
+        elapsed = now - t0
+        if not force and now - last_draw < 1.0:
+            return
+        last_draw = now
+        ratio = max(0.0, min(1.0, done_sec / total)) if total > 0 else 0.0
+        pct = int(ratio * 100)
+        if ratio >= 0.15 and elapsed > 0 and done_sec > 0:
+            speed = done_sec / elapsed
+            remain = (total - done_sec) / speed if speed > 0 else 0
+            tail = "预计还需 %s" % fmt_elapsed(remain)
+        else:
+            tail = "预计剩余 计算中..."
+        sys.stdout.write("\r  [已用 %s | %3d%% | %s]   " %
+                         (fmt_elapsed(elapsed), pct, tail))
+        sys.stdout.flush()
+
+    # ---- 4) 边切边识别 ----
+    lines = []
+    last = ""
+    repeat = 0
+    window = int(sr * 0.1)  # 每 100ms 喂给 VAD 一次
+
+    def recognize_segment(samples, start_sec):
+        """识别一段语音，返回 (时间戳秒, 文本) 或 None。"""
+        nonlocal last, repeat
+        if len(samples) < sr * 0.2:   # 太短的段直接丢，避免碎片
+            return None
+        s = recognizer.create_stream()
+        s.accept_waveform(sr, samples)
+        recognizer.decode_stream(s)
+        text = re.sub(r"\s+", " ", s.result.text).strip()
+        if not text:
+            return None
+        # 过滤静音段的幻觉重复：同一句连续出现超过2次就跳过
+        if text == last:
+            repeat += 1
+            if repeat >= 2:
+                return None
+        else:
+            repeat = 0
+        last = text
+        return (start_sec, text)
+
+    try:
+        for i in range(0, len(audio), window):
+            vad.accept_waveform(audio[i:i + window])
+            while not vad.empty():
+                seg = vad.front
+                start_sec = i / float(sr)
+                samples = np.array(seg.samples, dtype="float32")
+                r = recognize_segment(samples, start_sec)
+                if r:
+                    lines.append("[%s] %s" % (fmt_time(r[0]), r[1]))
+                draw_progress(start_sec)
+                vad.pop()
+        # flush 收尾：把尾部残留语音也吐出来
+        vad.flush()
+        while not vad.empty():
+            seg = vad.front
+            samples = np.array(seg.samples, dtype="float32")
+            start_sec = max(0.0, total - len(samples) / float(sr))
+            r = recognize_segment(samples, start_sec)
+            if r:
+                lines.append("[%s] %s" % (fmt_time(r[0]), r[1]))
+            vad.pop()
+        elapsed = time.time() - t0
+        sys.stdout.write("\r  [转写完成 | 100%% | 共耗时 %s]        \n" % fmt_elapsed(elapsed))
+        sys.stdout.flush()
+    except Exception as e:
+        import traceback as _tb
+        detail = _tb.format_exc()
+        print("  转写失败：", str(e)[:150])
+        try:
+            errlog = os.path.join(LOG_DIR, "错误日志.txt")
+            with open(errlog, "a", encoding="utf-8") as f:
+                f.write("\n===== %s 转写失败 =====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+                f.write("视频链接：%s\n" % (url or ""))
+                f.write(detail)
+        except Exception:
+            pass
+        print("  详细错误已写入「日志\\错误日志.txt」，可打开查看。")
+        return None
+    header = "视频链接：%s\n\n" % url if url else ""
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(lines))
+    return len(lines)
+
+
+def importlib_missing():
+    try:
+        import yt_dlp  # noqa: F401
+        return False
+    except ImportError:
+        print("\n[提示] 包内的抓字幕组件 yt-dlp 缺失。")
+        print("  绿色版应保持「运行环境」文件夹完整，别单独删里面的东西。")
+        return True
+
+
+def main():
+    print("=" * 56)
+    print("       字幕提取工具  YouTube / B站")
+    print("=" * 56)
+    # 运行模式（由总控 internal-auto.py 传入；单独双击时无参数=原行为，完全向后兼容）
+    #   --no-asr   方案2：只抓字幕，抓不到就干净返回，绝不下载音频
+    #   --asr-only 方案3：跳过抓字幕，直接下载音频做语音识别
+    args = set(sys.argv[1:])
+    no_asr = "--no-asr" in args
+    asr_only = "--asr-only" in args
+    if importlib_missing():
+        return
+
+    url = read_link()
+    if not url:
+        print("\n[提示] 没读到链接。")
+        print("用记事本打开「步骤1：输入链接.txt」，删掉占位文字、第一行粘贴视频链接，保存后再双击。")
+        return
+
+    platform = detect_platform(url)
+    if not platform:
+        print("\n[提示] 不认识这个链接，只支持 YouTube 和 B站。")
+        print("当前读到：", url)
+        return
+
+    common = []
+    if platform == "youtube":
+        print("平台：YouTube")
+        proxy = get_proxy()
+        if proxy:
+            print("代理：", proxy)
+            common += ["--proxy", proxy]
+        else:
+            print("提示：没发现本机代理端口，YouTube 可能抓不到（可手动复制字幕粘给 AI）。")
+        # YouTube Cookie（和 B站同一套机制）：带上登录态，大幅降低被判机器人的概率
+        # 抓取前先做"预检"，把 Cookie 状态醒目地亮出来，让用户一眼知道第一步完成没有
+        ck = find_cookie(YT_COOKIE_DIR, "youtube")
+        if ck:
+            bad = check_cookie(ck, "youtube")
+            if bad:
+                print("[预检] Cookie：找到文件，但%s。" % bad)
+                print("       建议先去已登录的 YouTube 页面重新导出，原样放进「Cookie」覆盖，再重跑。")
+            else:
+                print("[预检] Cookie：正常（YouTube 登录态已加载）")
+            common += ["--cookies", ck]
+        else:
+            print("[预检] Cookie：未配置「Cookie」。")
+            print("       公开视频可不配直接抓；若报机器人验证或抓不到，先按使用说明配 Cookie 再跑。")
+    else:
+        print("平台：B站")
+        ck = find_cookie(COOKIE_DIR, "bilibili")
+        if ck:
+            bad = check_cookie(ck, "bilibili")
+            if bad:
+                print("[预检] Cookie：找到文件，但%s。" % bad)
+                print("       建议先去已登录的 B站页面重新导出，原样放进「Cookie」覆盖，再重跑。")
+            else:
+                print("[预检] Cookie：正常（B站 登录态已加载）")
+            common += ["--cookies", ck]
+        else:
+            print("[预检] Cookie：未配置「Cookie」。")
+            print("       B站字幕大多需要登录，建议先按使用说明配 Cookie，否则大概率抓不到。")
+
+    print("\n【抓字幕】...")
+    last_out = ""
+    if asr_only:
+        # 方案3：用户直接选了音频通道，跳过字幕抓取，last_out 留空即可（后面强制走音频）。
+        subs = []
+    else:
+        # 指纹轮换：默认身份被拦就换下一个客户端指纹，而不是干等 20 秒（干等会加重机器人标记）。
+        # 一次请求就把中文+英文字幕全拿下，减少往返次数，降低触发风控的概率。
+        clients = PLAYER_CLIENTS if platform == "youtube" else [None]
+        for idx, client in enumerate(clients):
+            clean_tmp()
+            cmd = build_sub_cmd(url, common, client)
+            r = run(cmd)
+            last_out = r.all_output
+            subs = get_subs()
+            if subs:
+                break
+            # 只有"视频本身硬故障"才停止轮换；被拦/格式不支持/网络抖动都换下一个指纹试。
+            if platform == "youtube" and not is_hard_failure(last_out) and idx < len(clients) - 1:
+                print("    当前身份没拿到字幕，换下一种客户端指纹重试 ...")
+                time.sleep(2)
+                continue
+            break
+
+    vid = extract_id(url, platform)
+    safe = re.sub(r'[\\/:*?"<>|]', "_", vid)
+    # 出稿前顺带拿标题做文件名（拿不到就退回视频ID，不影响出稿）。
+    # 只在这里拿一次：字幕成功用它、无字幕走音频转写也复用同一个标题。
+    title = fetch_title(url, common)
+    name_part = safe_title(title, safe)
+    stem = "%s_%s" % (time.strftime("%Y%m%d"), name_part)
+    out_name = stem + "_文字稿.txt"
+    txt_path = os.path.join(OUT_DIR, out_name)
+    n = None
+    audio_saved = None
+
+    if not subs:
+        if no_asr:
+            # 方案2：只带 Cookie 抓字幕，抓不到就干净返回，绝不下载音频。
+            # 让总控据此回到菜单，由用户决定重试配 Cookie 还是改走音频。
+            reason, _ = diagnose(last_out, platform)
+            print("\n没抓到字幕：", reason)
+            print("（这一路只试字幕、不下载音频。回到菜单可重试配 Cookie，或改选音频。）")
+            clean_tmp()
+            return
+        if asr_only:
+            # 方案3：用户明确要音频通道，跳过 diagnose（last_out 为空、无需判断字幕轨）。
+            reason, no_subs = "按你的选择直接走音频", True
+        else:
+            reason, no_subs = diagnose(last_out, platform)
+        # 只有"确实无字幕轨"才降级到语音识别；其他原因（限流/会员/网络/验证）降级也没用
+        if no_subs:
+            print("\n这个视频没有现成字幕，改用本地语音识别从音频转文字 ...")
+            audio = download_audio(url, common, stem)
+            if audio:
+                audio_saved = audio
+                print("音频已下载到临时区（%.1f MB），开始识别..." % (os.path.getsize(audio) / 1048576.0))
+                n = transcribe_audio(audio, txt_path, url)
+                if n is None:
+                    # 识别失败：保留音频，方便排查和重跑（下次可续传，不必重新下载）
+                    print("这次没识别出文字，音频已保留，方便你排查或重跑：")
+                    print("  ", audio)
+                    print("    （确认不用了可以手动删掉这个文件或「音频」文件夹）")
+                else:
+                    # 识别成功：音频是中间产物，直接从磁盘删除，不进回收站。
+                    remove_audio(audio)
+                    print("临时音频已自动清理，不占电脑空间。")
+            else:
+                print("音频下载失败，改用手动方式。")
+        else:
+            print("\n没抓到字幕。原因：" + reason)
+        if n is None:
+            print("实在不行就手动复制视频字幕文字，粘给 AI 分析，一样能用。")
+            clean_tmp()
+            return
+    else:
+        subs.sort(key=lambda p: (0 if "zh" in os.path.basename(p).lower() else 1))
+        n = srt_to_txt(subs[0], txt_path, url)
+
+    clean_tmp()
+    write_success_log(url, platform, safe, n, via_asr=bool(audio_saved))
+    print("\n" + "=" * 56)
+    print("完成！共 %d 句" % n)
+    print("文字稿：", txt_path)
+    print("=" * 56)
+    try:
+        os.startfile(OUT_DIR)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()
+    print("\n完成，可直接关闭窗口。")
