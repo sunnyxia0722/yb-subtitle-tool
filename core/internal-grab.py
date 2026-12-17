@@ -425,6 +425,49 @@ def diagnose(out, platform):
     return tip("B站抓字幕失败，可把黑窗口截图发来排查。"), True
 
 
+def diagnose_audio(out, platform):
+    """音频下载失败后的诊断（和字幕阶段的 diagnose 分开）。
+    只返回一段提示文字。重点是：会员专属/私密/地区限制这类"换什么都没用"的硬故障，
+    要明确告诉用户别再重试、别再折腾 Cookie，直接走手动方式，别浪费时间。"""
+    low = (out or "").lower()
+    raw_error = ""
+    for ln in (out or "").splitlines():
+        if "error:" in ln.lower():
+            raw_error = ln.strip()[:170]
+            break
+
+    def tip(msg):
+        return msg + ("\n  原始报错：" + raw_error if raw_error else "")
+
+    # ---- 硬故障：视频需要权限/受保护，换 Cookie、换节点、重试都没用 ----
+    if ("join this channel" in low or "members only" in low
+            or "members-only" in low or "premium member" in low
+            or "exclusive perks" in low):
+        return tip("这是频道的会员专属视频，必须开通该频道会员才能拿到音频。"
+                   "换 Cookie、换节点、反复重试都没用——别再试了，直接走下面的手动方式。")
+    if "drm" in low or "protected" in low:
+        return tip("这个视频受版权保护（DRM 加密），字幕和音频都被锁住，任何工具都拿不到。"
+                   "别再试了，直接走下面的手动方式。")
+    if "private video" in low or "video is private" in low or "video has been removed" in low or "this video does not exist" in low:
+        return tip("视频已删除或设为私密，任何工具都拿不到，别再试了，走下面的手动方式。")
+    if "not available in your country" in low or "georestrict" in low:
+        return tip("这个视频有地区限制，当前网络访问不了，换个地区的节点或许有用；"
+                   "仍不行就走手动方式。")
+    # ---- 可恢复故障：值得重试 ----
+    if "sign in to confirm" in low or "not a bot" in low:
+        return tip("被判定为机器人。可先在「Cookie」文件夹放登录 Cookie，或换个住宅/家宽节点，再重试。")
+    if "cookies are no longer valid" in low or ("cookies" in low and "rotated" in low):
+        return tip("登录 Cookie 已失效（浏览器刷新过）。去已登录页面重新导出，原样放进「Cookie」覆盖，再重试。")
+    if "unable to download" in low or "connection" in low or "timed out" in low or "ssl" in low:
+        return tip("网络请求失败，检查代理是否开启、节点是否可用，稍后重试。")
+    if "429" in low or "too many requests" in low:
+        return tip("被网站限流了，稍等几分钟再试，或换个时间。")
+    if "format is not available" in low:
+        return tip("音频格式不可用（常见于出口 IP 或登录态问题）。换个代理节点，或重新导出 Cookie 后再试。")
+    # ---- 兜底 ----
+    return tip("音频下载失败，可把黑窗口截图发来排查，或走下面的手动方式。")
+
+
 def fmt_time(sec):
     """秒 -> HH:MM:SS 时间戳。"""
     sec = int(sec)
@@ -447,18 +490,37 @@ def write_success_log(url, platform, vid, n, via_asr=False):
 
 
 def download_audio(url, common, stem):
-    """下载原始音频流（bestaudio，免 ffmpeg）到临时区，与文字稿同名。返回路径或 None。音频用完即删。"""
+    """下载原始音频流（bestaudio，免 ffmpeg）到临时区，与文字稿同名。
+    返回 (路径, yt-dlp完整输出)：路径 None=失败，输出用于失败时诊断具体原因。音频用完即删。"""
     cmd = [PY, "-m", "yt_dlp", "-f", "bestaudio/best"] + common
     jsa = js_runtime_arg()
     if jsa:
         cmd += ["--js-runtimes", jsa]
     cmd += ["--sleep-requests", "2", "-o", os.path.join(AUDIO_DIR, stem + ".%(ext)s"), url]
-    # 音频下载让 yt-dlp 的原生进度条直接打到黑窗口：百分比/速度/剩余时间实时刷新，
-    # 用户一眼看出在走进度而不是卡死。这里刻意不捕获输出（capture_output 会把进度条吞掉），
-    # 也不强制 PYTHONIOENCODING（Windows 控制台用本地编码，强制 utf-8 反而让中文文件名乱码）。
-    # 抓字幕仍用 run() 捕获输出做诊断，两者互不影响。
+    # 实时进度条 + 失败诊断两者都要：边读边把 yt-dlp 的原始字节原样转发到屏幕
+    #（中文不乱码、进度条照常刷新），同时累积输出——失败时要靠它判断"会员专属/私密/地区限制"
+    # 等具体原因，不能再只说一句笼统的"音频下载失败"。
+    # 不强制 PYTHONIOENCODING：直接透传原始字节，屏幕显示与旧行为完全一致。
     print("\n>>> 正在下载音频，下方进度条会实时刷新（百分比 / 速度 / 剩余时间）...")
-    subprocess.run(cmd, cwd=BASE)
+    env = os.environ.copy()
+    chunks = []
+    proc = subprocess.Popen(cmd, cwd=BASE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env)
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            buf = os.read(fd, 8192)
+            if not buf:
+                break
+            chunks.append(buf)
+            try:
+                sys.stdout.buffer.write(buf)
+                sys.stdout.buffer.flush()
+            except Exception:
+                pass  # 屏幕转发失败也不影响下载和诊断
+    finally:
+        proc.wait()
+    full_out = b"".join(chunks).decode("utf-8", "ignore")
     files = [p for p in glob.glob(os.path.join(AUDIO_DIR, stem + ".*"))
              if not p.endswith((".part", ".ytdl"))]
     if not files:
@@ -468,7 +530,7 @@ def download_audio(url, common, stem):
                 os.remove(p)
             except Exception:
                 pass
-    return files[0] if files else None
+    return (files[0] if files else None), full_out
 
 
 def asr_model_paths():
@@ -851,7 +913,7 @@ def main():
         # 只有"确实无字幕轨"才降级到语音识别；其他原因（限流/会员/网络/验证）降级也没用
         if no_subs:
             print("\n这个视频没有现成字幕，改用本地语音识别从音频转文字 ...")
-            audio = download_audio(url, common, stem)
+            audio, audio_out = download_audio(url, common, stem)
             if audio:
                 audio_saved = audio
                 print("音频已下载到临时区（%.1f MB），开始识别..." % (os.path.getsize(audio) / 1048576.0))
@@ -866,7 +928,8 @@ def main():
                     remove_audio(audio)
                     print("临时音频已自动清理，不占电脑空间。")
             else:
-                print("音频下载失败，改用手动方式。")
+                # 音频也下载失败：诊断具体原因，会员/私密/地区这类硬故障明确劝停，别再折腾
+                print("\n[音频下载失败] " + diagnose_audio(audio_out, platform))
         else:
             print("\n没抓到字幕。原因：" + reason)
         if n is None:
