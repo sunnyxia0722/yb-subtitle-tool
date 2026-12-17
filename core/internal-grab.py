@@ -39,6 +39,19 @@ os.environ["TEMP"] = TMP_DIR
 os.environ["TMPDIR"] = TMP_DIR
 os.environ["XDG_CACHE_HOME"] = os.path.join(MODEL_DIR, "cache")
 
+# ---- CPU 线程自动检测（SenseVoice 语音识别用）----
+# 根据用户电脑逻辑核数动态决定，取一半算力——既快又不卡电脑。
+# 4核/4=低配机退化保护；16核/32核高配机能充分利用。
+def auto_threads():
+    """返回适合当前机器的线程数：逻辑核数的一半，至少 2。"""
+    total = os.cpu_count() or 4
+    return max(2, total // 2)
+N_THREADS = auto_threads()
+# 这些环境变量防止底层库（OpenMP/MKL/OpenBLAS）偷偷乱开线程抢资源
+os.environ["OMP_NUM_THREADS"] = str(N_THREADS)
+os.environ["MKL_NUM_THREADS"] = str(N_THREADS)
+os.environ["OPENBLAS_NUM_THREADS"] = str(N_THREADS)
+
 # 常见代理端口，哪个通用哪个（YouTube 需要）
 PROXY_PORTS = [10808, 7890, 10809, 1080, 2080, 1087, 20808]
 # Cookie：两个平台各一个文件夹，里面任意导出的文件按内容识别（不挑文件名）
@@ -602,7 +615,7 @@ def transcribe_audio(audio_path, txt_path, url):
     try:
         recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
             model=paths["model"], tokens=paths["tokens"],
-            num_threads=4, use_itn=True, language="auto", debug=False)
+            num_threads=N_THREADS, use_itn=True, language="auto", debug=False)
         vc = sherpa_onnx.VadModelConfig()
         vc.sample_rate = sr
         vc.silero_vad.model = paths["vad"]
@@ -611,7 +624,7 @@ def transcribe_audio(audio_path, txt_path, url):
         vc.silero_vad.min_speech_duration = 0.3
         vc.silero_vad.max_speech_duration = 15
         vc.silero_vad.window_size = 512
-        vc.num_threads = 4
+        vc.num_threads = N_THREADS
         vad = sherpa_onnx.VoiceActivityDetector(vc, buffer_size_in_seconds=15)
     except Exception as e:
         print("  识别引擎加载失败：", str(e)[:150])
