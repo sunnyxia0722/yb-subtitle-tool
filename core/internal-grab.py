@@ -106,7 +106,10 @@ def find_cookie(folder, platform="bilibili"):
     if not os.path.isdir(folder):
         return None
     if platform == "youtube":
-        keys = ("youtube.com", "SAPISID", "LOGIN_INFO", "VISITOR_INFO1_LIVE")
+        # Google 新版 Cookie 用 __Secure- 前缀（如 __Secure-3PAPISID），老版是 SAPISID/HSID；两代都认
+        keys = ("youtube.com", "SAPISID", "LOGIN_INFO", "VISITOR_INFO1_LIVE",
+                "__Secure-3PAPISID", "__Secure-3PSID", "__Secure-1PAPISID",
+                "__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PSIDTS")
     else:
         keys = ("bilibili.com", "SESSDATA", "DedeUserID", "bili_jct")
     files = [p for p in glob.glob(os.path.join(folder, "*"))
@@ -128,8 +131,12 @@ def find_cookie(folder, platform="bilibili"):
 def check_cookie(path, platform="bilibili"):
     """只在 Cookie 失效时给提醒；正常则静默。
     返回 None=正常（不打扰）；返回字符串=失效原因（需提醒重导）。
-    B站认 SESSDATA；YouTube 认 SAPISID/HSID/SSID/LOGIN_INFO 任一登录凭证。"""
-    keys = ("SESSDATA",) if platform == "bilibili" else ("SAPISID", "HSID", "SSID", "LOGIN_INFO")
+    B站认 SESSDATA；YouTube 认 SAPISID/HSID/SSID/LOGIN_INFO 或新版
+    __Secure-3PAPISID / __Secure-3PSID 等任一登录凭证。"""
+    keys = ("SESSDATA",) if platform == "bilibili" else (
+        "SAPISID", "HSID", "SSID", "LOGIN_INFO",
+        "__Secure-3PAPISID", "__Secure-3PSID", "__Secure-1PAPISID",
+        "__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PSIDTS")
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
@@ -151,7 +158,7 @@ def check_cookie(path, platform="bilibili"):
     except Exception:
         pass
     return ("没找到登录凭证 SESSDATA，可能导出不全或未登录" if platform == "bilibili"
-            else "没找到 YouTube 登录凭证（SAPISID/HSID 等），可能导出时未登录或导出不全")
+            else "没找到 YouTube 登录凭证（含新版 __Secure- 系列），可能导出时未登录或导出不全")
 
 
 def clean_url(url):

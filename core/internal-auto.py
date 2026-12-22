@@ -127,8 +127,12 @@ def cookie_ready(platform):
     cookie_dir = os.path.join(BASE, "Cookie")
     if not os.path.isdir(cookie_dir):
         return False, ""
+    # Google 新版 Cookie 用 __Secure- 前缀（如 __Secure-3PAPISID），老版是 SAPISID/HSID；两代都认
     keys = ("SESSDATA", "DedeUserID", "bili_jct") if platform == "bilibili" \
-        else ("SAPISID", "HSID", "SSID", "LOGIN_INFO", "youtube.com")
+        else ("SAPISID", "HSID", "SSID", "LOGIN_INFO",
+              "__Secure-3PAPISID", "__Secure-3PSID", "__Secure-1PAPISID",
+              "__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PSIDTS",
+              "VISITOR_INFO1_LIVE", "youtube.com")
     for name in os.listdir(cookie_dir):
         p = os.path.join(cookie_dir, name)
         if not os.path.isfile(p) or "说明" in name:
@@ -231,9 +235,17 @@ def main():
 
     ok = False
     result = None
-    # 方案1：免 Cookie 直取字幕（快）。两个平台都先走它，成功就停，不打扰用户。
+    # 方案1：按是否已配 Cookie 选最快路线，成功就停，不打扰用户。
+    # YouTube 要点（2026-12 实测）：代理出口 IP 下，免 Cookie 的 InnerTube 基本必回
+    # LOGIN_REQUIRED（"请登录以确认你不是机器人"），所以一旦有 Cookie 就优先带它直抓字幕，
+    # 几秒出稿、完全不下载音频；免 Cookie 只作为没配 Cookie 时的兜底，不再白撞一次墙。
     if platform == "youtube":
-        ok, result = try_engine(ENGINE_A2, "方案 1：免 Cookie 直取字幕（快）")
+        ready, _ = cookie_ready("youtube")
+        if ready:
+            ok, result = try_engine(ENGINE_A, "方案 1：带 Cookie 直抓字幕（快，不下载音频）",
+                                    extra_args=["--no-asr"])
+        else:
+            ok, result = try_engine(ENGINE_A2, "方案 1：免 Cookie 直取字幕（快）")
     else:
         # B站 API 直取：几秒出稿、匿名、完全不下载音频。
         ok, result = try_engine(ENGINE_B, "方案 1：B站字幕直取（免登录，不下载音频）")
