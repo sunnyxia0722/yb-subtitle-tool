@@ -971,6 +971,19 @@ class App:
                     if self.stop_all or auto._stop_flags.get(job) or auto._stop_requested:
                         stopped = True
                         break
+                    # 扩展登录态已经拿到字幕轨道、只是字幕文件下载被 429 限流时，
+                    # 更弱的本地 Cookie / 免 Cookie 路线不可能绕过，直接切到音频兜底，少等时间。
+                    step_out = auto.last_output(job) or ""
+                    if (idx == 0 and step_env.get("YB_SCRIBE_COOKIE_FILE") == auto.ext_cookie_file()
+                            and "429" in step_out and "too many requests" in step_out.lower()):
+                        asr_idx = next((j for j, s in enumerate(steps)
+                                        if "--asr-only" in (s[2] or [])), None)
+                        if asr_idx is not None and asr_idx > idx + 1:
+                            self.push_log(
+                                "\n[任务#%s][智能降级] 扩展登录态有效、字幕轨道已找到，但字幕下载被 YouTube 限流 429；"
+                                "跳过本地 Cookie / 免 Cookie 路线，直接走音频转写兜底。\n" % tid)
+                            steps = steps[:idx + 1] + steps[asr_idx:]
+                            total = len(steps)
                     if idx + 1 < len(steps):
                         self.q.put(("status", "[任务#%s] 方案 %d/%d 未出稿 → 切换方案 %d/%d：%s" %
                                     (tid, idx + 1, total, idx + 2, total, steps[idx + 1][0])))

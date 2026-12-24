@@ -15,6 +15,7 @@ import socket
 import shutil
 import subprocess
 import threading
+import tempfile
 import importlib.util
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
@@ -39,6 +40,10 @@ os.makedirs(TMP_DIR, exist_ok=True)
 # 关键：把模型/临时/cache 全部指向包内，绝不外溢到用户电脑（保证删文件夹=彻底卸载）
 os.environ["HF_HOME"] = MODEL_DIR
 os.environ["HUGGINGFACE_HUB_CACHE"] = os.path.join(MODEL_DIR, "hub")
+# 在把 TEMP 改到包内中文路径之前，先记住系统纯 ASCII 临时目录：
+# curl_cffi 底层的 libcurl 在 Windows 上读含中文路径的 CA 证书会报 curl (77)
+# "error adding trust anchors"，因此把 certifi 的证书复制到系统 TEMP 再给 SSL_CERT_FILE。
+SYS_TEMP = tempfile.gettempdir()
 os.environ["TMP"] = TMP_DIR
 os.environ["TEMP"] = TMP_DIR
 os.environ["TMPDIR"] = TMP_DIR
@@ -126,6 +131,54 @@ def ensure_ejs_solver():
     except Exception as e:
         return False, "补装 yt-dlp-ejs 失败：%s" % str(e)[:100]
     return False, "补装 yt-dlp-ejs 失败（pip 返回 %s）" % r.returncode
+
+
+# yt-dlp 下载 YouTube 字幕/视频时会指定浏览器 TLS 指纹伪装（impersonation），
+# 依赖 curl_cffi。pip 安装的 yt-dlp 默认不带它，日志会出现
+# "The extractor specified to use impersonation for this download, but no
+# impersonate target is available"，字幕请求容易被 429 限流。
+# 绿色版在 runtime/optional/ 放好离线 wheel，缺失时自动补装，绝不联网装包。
+OPTIONAL_DIR = os.path.join(ENV_DIR, "optional")
+
+
+def ensure_impersonation():
+    """确保 curl_cffi 可用；缺失时用包内离线 wheel 补装。返回 (是否可用, 说明)。"""
+    try:
+        import curl_cffi  # noqa: F401
+        return True, ""
+    except ImportError:
+        pass
+    wheels = glob.glob(os.path.join(OPTIONAL_DIR, "*.whl"))
+    if not wheels:
+        return False, "包内缺少 curl_cffi 离线组件（runtime/optional/ 下没有 wheel）"
+    try:
+        r = subprocess.run(
+            [PY, "-m", "pip", "install", "--no-index", "--find-links", OPTIONAL_DIR,
+             "curl_cffi"],
+            cwd=BASE, capture_output=True, text=True, timeout=120,
+        )
+        if r.returncode == 0:
+            import curl_cffi  # noqa: F401
+            return True, "已用包内离线组件补装浏览器请求伪装（curl_cffi）"
+        return False, "补装 curl_cffi 失败（pip 返回 %s）" % r.returncode
+    except Exception as e:
+        return False, "补装 curl_cffi 失败：%s" % str(e)[:100]
+
+
+def ensure_ascii_ca_bundle():
+    """把 certifi 根证书复制到纯 ASCII 系统临时目录，避开中文路径的 curl (77)。"""
+    try:
+        import certifi
+        src = certifi.where()
+        dst = os.path.join(SYS_TEMP, "yb_scribe_cacert.pem")
+        # 内容一致就不重复写；避免每次启动都写一遍 219KB
+        if not os.path.isfile(dst) or os.path.getsize(dst) != os.path.getsize(src):
+            shutil.copyfile(src, dst)
+        os.environ["SSL_CERT_FILE"] = dst
+        os.environ["REQUESTS_CA_BUNDLE"] = dst
+        return True
+    except Exception:
+        return False
 
 
 def get_proxy():
@@ -537,9 +590,17 @@ def diagnose(out, platform):
     # 地区限制
     if "not available in your country" in low or "georestrict" in low:
         return "这个视频有地区限制，当前网络访问不了，换个地区的节点再试。", True
-    # 限流
+    # 限流：区分「字幕轨道已找到、字幕 CDN 下载 429」与「整体 429」
     if "429" in low or "too many requests" in low:
+        if "subtitles" in low and "unable to download" in low:
+            return tip("扩展登录态已生效、字幕轨道也找到了，只是字幕文件下载地址被 YouTube 限流（429），"
+                       "换客户端指纹或重导 Cookie 都解决不了；音频通道通常不受影响，"
+                       "下面直接用音频转写兜底即可，或稍后/换节点再试字幕直抓。"), True
         return "被网站限流了，稍等几分钟再试，或换个时间。", True
+    # 浏览器 TLS 指纹伪装组件缺失
+    if "no impersonate target is available" in low:
+        return tip("包内缺少浏览器请求伪装组件（curl_cffi），字幕请求更容易被限流；"
+                   "请确认 runtime 文件夹完整，软件会尝试用包内离线组件自动补装。"), True
     # 视频不可见（unavailable 很可能仍是 Cookie/IP 问题，仍尝试音频降级）
     if "private video" in low or "video is private" in low or "removed" in low:
         return "视频已删除或设为私密。", False
@@ -964,6 +1025,13 @@ def importlib_missing():
                 print("[自检] " + msg + "。")
         else:
             print("[自检] " + msg + "；YouTube 播放器 JS 挑战可能解不出。")
+        ok2, msg2 = ensure_impersonation()
+        if ok2:
+            if msg2:
+                print("[自检] " + msg2 + "。")
+        else:
+            print("[自检] " + msg2 + "；YouTube 字幕可能更容易触发 429 限流。")
+        ensure_ascii_ca_bundle()
         return False
     except ImportError:
         print("\n[提示] 包内的抓字幕组件 yt-dlp 缺失。")

@@ -220,7 +220,8 @@ YouTube 自带的 AI 总结给不了完整字幕文件，也没法按你的框�
   使用说明.txt                就是你正在看的这份
   core                       工具的内核（6 个 py 程序都收在这里），别删别动
   （runtime 里面的 JS运行时/node.exe 和 yt-dlp-ejs 求解器是解 YouTube 播放器校验用的，
-   runtime/optional 里还备了一份离线安装包，别单独删；缺了会只剩图片、音频也下不了）
+   curl_cffi 是下载字幕时的浏览器指纹伪装组件；runtime/optional 里还备了离线安装包，
+   别单独删；缺了会只剩图片、音频也下不了，或字幕下载被限流 429）
 
 
 【工具归工具，AI 归 AI】
