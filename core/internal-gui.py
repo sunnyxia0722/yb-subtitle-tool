@@ -47,6 +47,11 @@ _spec_bridge = importlib.util.spec_from_file_location("yb_bridge", os.path.join(
 bridge = importlib.util.module_from_spec(_spec_bridge)
 _spec_bridge.loader.exec_module(bridge)
 
+# 一键安装扩展辅助（打开扩展页 + 定位文件夹 + 自动填充 Windows 文件夹选择框）
+_spec_ext = importlib.util.spec_from_file_location("yb_ext_helper", os.path.join(CORE, "internal-ext-helper.py"))
+ext_helper = importlib.util.module_from_spec(_spec_ext)
+_spec_ext.loader.exec_module(ext_helper)
+
 # 外部歌词对齐入口（集中配置，失效时改一行）
 LYRIC_LINKS = [
     ("Lyrics Aligner", "主推 · 有 GitHub 源 · 浏览器本地跑不上传 · 需代理",
@@ -1130,11 +1135,11 @@ class App:
         label(c0g, "在已登录 YouTube 的 Chrome / Edge 加载一次包内「扩展」，登录态自动同步给本软件，"
                    "以后不用再登录、也不用手动导 Cookie。",
               9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 8))
-        btn(c0g, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
         for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
             if cdp.find_browser(bkey):
-                btn(c0g, "打开 %s 扩展页" % bname,
-                    lambda k=bkey: self.on_open_extensions_page(k), primary=False).pack(side="left", padx=(8, 0))
+                btn(c0g, "一键安装扩展（%s）" % bname,
+                    lambda k=bkey: self.on_one_click_ext(k), primary=False).pack(side="left")
+        btn(c0g, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
 
         card1 = Card(outer)
         card1.pack_card(fill="x", pady=(0, 12))
@@ -1511,6 +1516,8 @@ class App:
                 item = self.q.get_nowait()
                 if item[0] == "log":
                     self._append_log(item[1])
+                elif item[0] == "ext_status":
+                    self._ext_helper_status(item[1])
                 elif item[0] == "probe":
                     self._apply_probe_result(item[1])
                     self.push_log("\n[出口自检] %s（代理：%s）\n" %
@@ -1630,18 +1637,18 @@ class App:
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
-        btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
         for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
             if cdp.find_browser(bkey):
-                btn(br, "打开 %s 扩展页" % bname,
-                    lambda k=bkey: self.on_open_extensions_page(k), primary=False).pack(side="left", padx=(8, 0))
+                btn(br, "一键安装扩展（%s）" % bname,
+                    lambda k=bkey: self.on_one_click_ext(k), primary=False).pack(side="left")
+        btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
-            "1. 点「打开扩展文件夹」，记住里面的「扩展」文件夹位置",
-            "2. 点「打开 Chrome / Edge 扩展页」→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选「扩展」文件夹",
-            "3. 扩展图标出现 ✓ 即同步成功（配对码已自动读取，只需加载这一次；软件重启不用重配）",
+            "1. 点「一键安装扩展（Chrome / Edge）」：会自动打开扩展页、定位并选中包内「扩展」文件夹、复制好路径",
+            "2. 在扩展页右上角开一次「开发者模式」→ 点「加载已解压的扩展程序」→ 文件夹选择框会自动填好路径，点确认即可",
+            "3. 扩展图标出现 ✓ 即同步成功（只需这一次；软件或浏览器重启都不用重配，也不用重新登录）",
         ):
             label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
         self._refresh_bridge_card()
@@ -1799,6 +1806,29 @@ class App:
             "  Chrome / Chromium 系：chrome://extensions\n"
             "  Edge：edge://extensions\n"
             "然后开启「开发者模式」→「加载已解压的扩展程序」→ 选包内「扩展」文件夹。")
+
+    def _ext_helper_status(self, msg):
+        """一键安装扩展的进度回传（由主线程执行）。"""
+        if hasattr(self, "bridge_state_label"):
+            self.bridge_state_label.configure(text="● " + msg, fg=C["primary"])
+        self.push_log("\n[扩展安装] " + msg + "\n")
+
+    def on_one_click_ext(self, browser_key):
+        """一键安装扩展：开扩展页 + 定位文件夹 + 复制路径 + 自动填「选择文件夹」对话框。"""
+        exe = cdp.find_browser(browser_key)
+        if not exe:
+            messagebox.showwarning("没找到浏览器", "没检测到 %s，请先在已登录 YouTube 的浏览器手动打开扩展页。" % browser_key)
+            return
+
+        def set_clipboard(text):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+
+        def status(msg):
+            self.q.put(("ext_status", msg))
+
+        ext_helper.start_one_click(browser_key, exe, set_clipboard=set_clipboard, on_status=status)
 
     def on_copy_pair_code(self):
         try:
