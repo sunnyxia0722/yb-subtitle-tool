@@ -87,6 +87,13 @@ def _write_status(**kw):
         pass
 
 
+class _Server(ThreadingHTTPServer):
+    # Windows 上 SO_REUSEADDR 允许两个进程绑同一端口，会导致多实例互相抢请求；
+    # 关掉它，让第二个实例顺延到下一个端口（38491-38499 共 9 个备选）。
+    allow_reuse_address = False
+    daemon_threads = True
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -171,8 +178,7 @@ def start():
         pair_code()
         for port in PORTS:
             try:
-                srv = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
-                srv.daemon_threads = True
+                srv = _Server(("127.0.0.1", port), _Handler)
                 _server = srv
                 _thread = threading.Thread(target=srv.serve_forever, name="yb-cookie-bridge", daemon=True)
                 _thread.start()
@@ -192,6 +198,26 @@ def stop():
             except Exception:
                 pass
             _server = None
+
+
+def uninstall():
+    """停用扩展同步并清除本机配对码/同步状态，返回新配对码。
+
+    浏览器里已加载的扩展由 Chrome/Edge 自己管理，外部程序无法直接移除；
+    清除配对码后旧扩展的推送会立即被 403 拒绝，不再影响 Cookie，
+    用户在扩展页点一次「移除」即可彻底删掉。服务随即以新配对码重启，
+    方便以后想重新启用时无需重启软件。
+    """
+    stop()
+    for p in (PAIR_FILE, STATUS_FILE):
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except Exception:
+            pass
+    code = pair_code()
+    start()
+    return code
 
 
 def bridge_text():

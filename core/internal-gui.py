@@ -1644,12 +1644,14 @@ class App:
                     lambda k=bkey: self.on_one_click_ext(k), primary=False).pack(side="left")
         btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
+        btn(br, "卸载扩展", self.on_uninstall_ext, primary=False).pack(side="left", padx=(8, 0))
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
-            "1. 点「一键安装扩展（Chrome / Edge）」：会自动打开扩展页、定位并选中包内「扩展」文件夹、复制好路径",
+            "1. 点「一键安装扩展（Chrome / Edge）」：会自动打开扩展页并复制好包内「扩展」文件夹路径",
             "2. 在扩展页右上角开一次「开发者模式」→ 点「加载已解压的扩展程序」→ 文件夹选择框会自动填好路径，点确认即可",
             "3. 扩展图标出现 ✓ 即同步成功（只需这一次；软件或浏览器重启都不用重配，也不用重新登录）",
+            "4. 不想用了点「卸载扩展」：立即停用同步并打开扩展页，在扩展卡片上点一次「移除」即彻底删掉",
         ):
             label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
         self._refresh_bridge_card()
@@ -1839,6 +1841,34 @@ class App:
             self.bridge_state_label.configure(text="● 配对码 %s 已复制，无需手动填写（扩展会自动读取）。" % bridge.pair_code())
         except Exception:
             pass
+
+    def on_uninstall_ext(self):
+        """一键停用扩展同步并打开浏览器扩展页，用户点一次「移除」即彻底卸载。"""
+        if not messagebox.askyesno(
+            "卸载扩展",
+            "将立即停用登录态同步（旧扩展不再能推送），并打开 Chrome / Edge 的扩展管理页。\n\n"
+            "Chrome 不允许外部程序直接删掉浏览器里的扩展，请在打开的扩展页里对\n"
+            "「YB Scribe 登录态同步」点一次「移除」，即可彻底卸载。\n\n是否继续？",
+            parent=self.root,
+        ):
+            return
+        bname = (bridge.status().get("browser") or "").lower()
+        key = "edge" if "edge" in bname else ("chrome" if "chrome" in bname else None)
+        bridge.uninstall()
+        self.on_open_extensions_page(key)
+        self.push_log("[扩展] 已清除本机配对码并停用同步；请在浏览器扩展页点「移除」彻底卸载。\n")
+        self._refresh_bridge_card()
+        if hasattr(self, "bridge_state_label"):
+            self.bridge_state_label.configure(
+                text="● 已停用扩展同步并打开扩展页；请对「YB Scribe 登录态同步」点一次「移除」。"
+                     "以后想重新启用，回到本页点「一键安装扩展」即可。")
+        messagebox.showinfo(
+            "已停用同步",
+            "本机配对码已作废，旧扩展不会再推送登录态。\n\n"
+            "请在刚打开的扩展页里对「YB Scribe 登录态同步」点一次「移除」，"
+            "这样浏览器里也不留任何东西。",
+            parent=self.root,
+        )
 
     def refresh_cookie_page(self):
         self._refresh_bridge_card()
