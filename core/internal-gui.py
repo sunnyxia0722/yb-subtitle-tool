@@ -566,7 +566,7 @@ class App:
         for u, plat in accepted:
             self.tasks.append({"id": self._next_id(), "url": u, "plat": plat,
                                "status": "waiting", "result": None, "error": "",
-                               "started_at": None, "elapsed": None})
+                               "started_at": None, "elapsed": None, "success_via": ""})
         if clear:
             self.link_input.delete("1.0", "end")
         msgs = []
@@ -592,6 +592,24 @@ class App:
         if link:
             self.link_input.insert("1.0", link + "\n")
             self.push_log("\n[导入] 已从「步骤1：输入链接.txt」读取链接。\n")
+
+    @staticmethod
+    def _success_method(label_text):
+        """把成功的方案标题转成用户一眼能懂的方式名称。"""
+        t = label_text or ""
+        if "扩展登录态" in t:
+            return "扩展登录态直抓"
+        if "B站 Cookie" in t or "带 B站" in t:
+            return "B站 Cookie 直抓"
+        if "本地 Cookie" in t:
+            return "本地 Cookie 直抓"
+        if "免 Cookie" in t:
+            return "免 Cookie 直取"
+        if "免登录" in t:
+            return "B站免登录直取"
+        if "音频" in t or "语音识别" in t:
+            return "音频转写兜底"
+        return t.split("：", 1)[-1][:24] or "自动降级"
 
     @staticmethod
     def _fmt_elapsed(sec):
@@ -682,6 +700,9 @@ class App:
 
         ops = tk.Frame(row, bg=bg)
         ops.pack(side="right", padx=(0, 6))
+        if t["status"] == "done" and t.get("success_via"):
+            tk.Label(ops, text="成功方式：" + t["success_via"], font=(FONT, 8),
+                     bg=bg, fg=C["ok"], anchor="w").pack(side="left", padx=(0, 10))
         el_lbl = tk.Label(ops, text=self._elapsed_text(t), font=(FONT, 8),
                           bg=bg, fg=C["muted"], anchor="w")
         el_lbl.pack(side="left", padx=(0, 8))
@@ -751,6 +772,7 @@ class App:
         t["result"] = None
         t["started_at"] = None
         t["elapsed"] = None
+        t["success_via"] = ""
         if mode != "normal":
             self.retry_modes[tid] = mode
         else:
@@ -767,6 +789,7 @@ class App:
                 t["result"] = None
                 t["started_at"] = None
                 t["elapsed"] = None
+                t["success_via"] = ""
                 n += 1
         if n:
             self.push_log("\n[队列] 重新加入 %d 条失败任务。\n" % n)
@@ -1051,7 +1074,8 @@ class App:
                     tried.append("%s %s" % (short, "成功" if ok_run else "未出稿"))
                     self.task_attempts[tid] = list(tried)
                     if ok_run:
-                        self.q.put(("task_done", tid, True, result, False))
+                        self.q.put(("task_done", tid, True, result, False,
+                                    self._success_method(label_text)))
                         return
                     if self.stop_all or auto._stop_flags.get(job) or auto._stop_requested:
                         stopped = True
@@ -1085,7 +1109,7 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_task_done(self, tid, ok, result, stopped):
+    def on_task_done(self, tid, ok, result, stopped, success_via=""):
         job = "t%d" % tid
         out = auto.last_output(job)      # 先取本任务输出，再清理，保证诊断归因不错乱
         auto.clear_job(job)
@@ -1101,9 +1125,11 @@ class App:
             elif ok:
                 task["status"] = "done"
                 task["result"] = result
+                task["success_via"] = success_via or "自动降级"
                 self.set_last_result(result)
-                self.push_log("\n[完成] 第 %s 条文字稿：%s（尝试过程：%s%s）\n" %
-                              (tid, result, " → ".join(tried) if tried else "方案 1", cost))
+                self.push_log("\n[完成] 第 %s 条文字稿：%s（成功方式：%s；尝试过程：%s%s）\n" %
+                              (tid, result, task["success_via"],
+                               " → ".join(tried) if tried else "方案 1", cost))
             else:
                 task["status"] = "failed"
                 hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
@@ -1147,11 +1173,18 @@ class App:
         if self._queue_started_at:
             queue_cost = "，总耗时 %s" % self._fmt_elapsed(time.time() - self._queue_started_at)
             self._queue_started_at = None
-        done = sum(1 for t in self.tasks if t["status"] == "done")
+        done_tasks = [t for t in self.tasks if t["status"] == "done"]
+        done = len(done_tasks)
         failed = sum(1 for t in self.tasks if t["status"] == "failed")
         if done or failed:
+            by_method = {}
+            for t in done_tasks:
+                via = t.get("success_via") or "自动降级"
+                by_method[via] = by_method.get(via, 0) + 1
+            via_txt = "（%s）" % "、".join("%s %d 条" % (k, v) for k, v in by_method.items()) if by_method else ""
             tail = "，可点「重试失败项」或检查 Cookie / 代理后重试。" if failed else "，结果都在「输出」文件夹。"
-            self.push_log("\n[队列完成] 成功 %d 条，失败 %d 条%s%s\n" % (done, failed, queue_cost, tail))
+            self.push_log("\n[队列完成] 成功 %d 条%s，失败 %d 条%s%s\n" %
+                          (done, via_txt, failed, queue_cost, tail))
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
@@ -1604,7 +1637,8 @@ class App:
                             p["eta_total"] = max(30, eta)
                     self._render_progress(True)
                 elif item[0] == "task_done":
-                    self.on_task_done(item[1], item[2], item[3], item[4])
+                    self.on_task_done(item[1], item[2], item[3], item[4],
+                                      item[5] if len(item) > 5 else "")
                 elif item[0] == "ytdlp_done":
                     self.running = False
                     self.set_mode(self.mode)
