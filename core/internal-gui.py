@@ -1668,26 +1668,30 @@ class App:
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
+        br1 = tk.Frame(br, bg=C["card"])
+        br1.pack(fill="x", pady=(0, 8))
+        br2 = tk.Frame(br, bg=C["card"])
+        br2.pack(fill="x")
         if self.ext_browser_map:
-            om = browser_dropdown(br, self.ext_browser_var, list(self.ext_browser_map.keys()))
+            om = browser_dropdown(br1, self.ext_browser_var, list(self.ext_browser_map.keys()))
             om.pack(side="left")
-            self.btn_install_ext = btn(br, "一键安装扩展", self.on_one_click_ext, primary=False)
+            self.btn_install_ext = btn(br1, "一键安装扩展", self.on_one_click_ext, primary=False)
             self.btn_install_ext.pack(side="left", padx=(8, 0))
             self.install_ext_buttons.append(self.btn_install_ext)
-            self.btn_reload_ext = btn(br, "重新加载扩展", self.on_reload_ext, primary=False)
+            self.btn_reload_ext = btn(br1, "重新加载扩展", self.on_reload_ext, primary=False)
             self.btn_reload_ext.pack(side="left", padx=(8, 0))
-            btn(br, "打开扩展管理页",
+            btn(br1, "打开扩展管理页",
                 lambda: self.on_open_extensions_page(
                     self.ext_browser_map.get(self.ext_browser_var.get())),
                 primary=False).pack(side="left", padx=(8, 0))
         else:
             self.btn_install_ext = None
             self.btn_reload_ext = None
-            label(br, "未检测到支持扩展的 Chromium 系浏览器，请用下方备用方式导入 cookies.txt", 9, color=C["bad"]).pack(side="left")
-        btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
-        btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
-        btn(br, "卸载扩展", self.on_uninstall_ext, primary=False).pack(side="left", padx=(8, 0))
-        btn(br, "对比代理/直连出口", self.on_compare_exit, primary=False).pack(side="left", padx=(8, 0))
+            label(br1, "未检测到支持扩展的 Chromium 系浏览器，请用下方备用方式导入 cookies.txt", 9, color=C["bad"]).pack(side="left")
+        btn(br2, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
+        btn(br2, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
+        btn(br2, "卸载扩展", self.on_uninstall_ext, primary=False).pack(side="left", padx=(8, 0))
+        btn(br2, "对比代理/直连出口", self.on_compare_exit, primary=False).pack(side="left", padx=(8, 0))
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
