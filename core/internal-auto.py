@@ -15,7 +15,7 @@ import os
 import sys
 import time
 import glob
-import locale
+import codecs
 import subprocess
 import importlib.util
 import shutil
@@ -31,7 +31,8 @@ ENGINE_A = os.path.join(CORE, "internal-grab.py")
 ENGINE_A2 = os.path.join(CORE, "internal-innertube.py")
 ENGINE_B = os.path.join(CORE, "internal-bili.py")   # B站字幕 API 直取（免 Cookie / 不下载音频）
 
-_OUT_ENC = locale.getpreferredencoding(False) or "utf-8"
+_OUT_ENC = "utf-8"      # 引擎输出与子进程 PYTHONIOENCODING 统一 UTF-8，杜绝中文乱码
+_DECODERS = {}          # tag -> UTF-8 增量解码器，避免 4096 字节块把中文劈成两半
 _active_procs = {}     # job_id -> Popen，支持最多 3 条并发时各自独立终止
 _stop_flags = {}       # job_id -> bool
 _last_outputs = {}     # job_id -> 最后一次引擎输出，供并发诊断各自归因
@@ -150,18 +151,28 @@ def job_link_of(job_id):
     return os.path.join(BASE, "运行环境", "_tmp", "jobs", job_id + "_link.txt") if job_id else None
 
 
+def _tag_text(text, tag=""):
+    """给并发日志每行加 [任务#N] 前缀；进度条回车行不加，避免刷屏。"""
+    if not tag:
+        return text
+    lines = [("[任务#%s] %s" % (tag, ln) if ln.strip() and not ln.startswith("\r") else ln)
+             for ln in text.split("\n")]
+    return "\n".join(lines)
+
+
 def _emit_bytes(chunk, tag=""):
-    """逐字节透传引擎输出；GUI 并发时走线程安全日志回调并标注任务号，避免多线程抢 sys.stdout。"""
+    """逐字节透传引擎输出：统一 UTF-8 增量解码，中文不乱码、跨块不截断。"""
     if _log_sink is not None:
-        text = chunk.decode(_OUT_ENC, "replace")
-        if tag:
-            lines = [("[任务#%s] %s" % (tag, ln) if ln.strip() and not ln.startswith("\r") else ln)
-                     for ln in text.split("\n")]
-            text = "\n".join(lines)
-        try:
-            _log_sink(text)
-        except Exception:
-            pass
+        dec = _DECODERS.get(tag)
+        if dec is None:
+            dec = codecs.getincrementaldecoder(_OUT_ENC)("replace")
+            _DECODERS[tag] = dec
+        text = dec.decode(chunk, False)
+        if text:
+            try:
+                _log_sink(_tag_text(text, tag))
+            except Exception:
+                pass
         return
     out = sys.stdout
     buf = getattr(out, "buffer", None)
@@ -173,17 +184,21 @@ def _emit_bytes(chunk, tag=""):
         except Exception:
             pass
     try:
-        out.write(chunk.decode(_OUT_ENC, "replace"))
+        out.write(codecs.getincrementaldecoder(_OUT_ENC)("replace").decode(chunk))
         out.flush()
     except Exception:
         pass
 
 
 def _emit_text(s, tag=""):
+    """总控自己生成的中文行直接走文本，不经过字节解码。"""
     if _log_sink is not None:
-        _emit_bytes(s.encode("utf-8"), tag)
-    else:
-        print(s)
+        try:
+            _log_sink(_tag_text(s, tag))
+        except Exception:
+            pass
+        return
+    print(s)
 
 
 def try_engine(script, label, extra_args=None, env=None, tag=""):
@@ -203,6 +218,9 @@ def try_engine(script, label, extra_args=None, env=None, tag=""):
     _emit_text("-" * 56, tag)
     before = snapshot(out_dir)
     cmd = [PY, script] + list(extra_args or [])
+    env = dict(env or os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"   # 强制子进程输出 UTF-8，与解码端一致
+    env["PYTHONUTF8"] = "1"
     chunks = []
     proc = None
     try:
@@ -221,6 +239,14 @@ def try_engine(script, label, extra_args=None, env=None, tag=""):
         _emit_text("方案执行出错：%s" % str(e)[:120], tag)
     finally:
         _active_procs.pop(job, None)
+        dec = _DECODERS.pop(tag, None)
+        if dec is not None and _log_sink is not None:
+            tail = dec.decode(b"", True)
+            if tail:
+                try:
+                    _log_sink(_tag_text(tail, tag))
+                except Exception:
+                    pass
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()

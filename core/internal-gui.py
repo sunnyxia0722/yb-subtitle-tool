@@ -1157,8 +1157,9 @@ class App:
     def push_log(self, s):
         s = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
         if "\r" in s:
-            # 进度条用 \r 覆盖同一行，只裁每行自己的 \r 之前内容，避免整块日志被截断
-            s = "\n".join(ln.split("\r")[-1] for ln in s.split("\n"))
+            # Windows 行尾是 \r\n：先去掉行尾 \r（否则整行会被当成进度条覆盖而清空），
+            # 再对真正的进度条取最后一个 \r 之后的最新内容。
+            s = "\n".join(ln.rstrip("\r").split("\r")[-1] for ln in s.split("\n"))
         if s:
             self.q.put(("log", s))
             status = self._status_from_log(s)
