@@ -920,7 +920,7 @@ def main():
             # 总控会自动接上音频转写，全程无需用户做选择。
             reason, _ = diagnose(last_out, platform)
             print("\n没抓到字幕：", reason)
-            print("（这一路只试字幕、不下载音频；总控将自动下载音频转文字。）")
+            print("（这一路只试字幕、不下载音频；总控会自动切换下一种方案，无需手动选择。）")
             clean_tmp()
             return
         if asr_only:

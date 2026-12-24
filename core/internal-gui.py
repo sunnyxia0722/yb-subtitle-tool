@@ -634,16 +634,31 @@ class App:
 
     # ---------- 队列调度（单后台线程，串行） ----------
     def _steps_for(self, task):
-        """自动链路：先秒抓现成字幕，抓不到就自动下载音频转文字，全程不弹黑窗口、不让用户选。"""
+        """按平台优先级自动降级，全程不弹黑窗口、不让用户选：
+        YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写；
+        B站：免 Cookie 直取 → 有 Cookie 直抓 → 自动下载音频转写。
+        没配对应平台 Cookie 时跳过「有 Cookie」那一步，不浪费一次必然失败的请求。
+        """
         mode = self.retry_modes.pop(task["id"], None)
-        asr_step = ("自动兜底：下载音频并本地转写（无需手动选择）", auto.ENGINE_A, ["--asr-only"])
+        asr_step = ("方案 3：自动下载音频并本地转写（无需手动选择）", auto.ENGINE_A, ["--asr-only"])
         if mode == "asr":
             return [("方案 3：音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"])]
         if mode == "free":
             return [("方案 1：免 Cookie 直取字幕（快）", auto.ENGINE_A2, None), asr_step]
         if task["plat"] == "bilibili":
-            return [("方案 1：B站字幕直取（免登录，不下载音频）", auto.ENGINE_B, None), asr_step]
-        return [("方案 1：带 Cookie 直抓字幕（快，不下载音频）", auto.ENGINE_A, ["--no-asr"]), asr_step]
+            steps = [("方案 1：B站免登录字幕直取（快，不下载音频）", auto.ENGINE_B, None)]
+            if auto.cookie_file("bilibili"):
+                steps.append(("方案 2：带 B站 Cookie 直抓字幕（不下载音频）",
+                              auto.ENGINE_A, ["--no-asr"]))
+            steps.append(asr_step)
+            return steps
+        steps = []
+        if auto.cookie_file("youtube"):
+            steps.append(("方案 1：带 Cookie 直抓字幕（快，不下载音频）",
+                          auto.ENGINE_A, ["--no-asr"]))
+        steps.append(("方案 2：免 Cookie 直取字幕（快，不下载音频）", auto.ENGINE_A2, None))
+        steps.append(asr_step)
+        return steps
 
     def _schedule_queue(self):
         """主线程调用：空闲时启动下一条 waiting；缺 YouTube Cookie 时整队停在开工前。"""
@@ -656,19 +671,14 @@ class App:
         need_yt = any(t["plat"] == "youtube" for t in self.tasks if t["status"] in ("waiting", "running"))
         level, detail = auto.cookie_expiry_info("youtube")
         if need_yt and level in ("none", "expired"):
-            self.cookie_gate = True
-            self.queue_running = False
-            self._refresh_queue_view()
             word = "还没配置" if level == "none" else "已过期（%s）" % detail
-            self.set_mode("no_cookie",
-                          "队列含 YouTube 链接，Cookie %s：按引导配好后会自动继续队列" % word)
-            self.push_log("\n[等待 Cookie] YouTube Cookie %s，已弹出配置引导；配好会自动继续队列。\n" % word)
+            self.push_log("\n[提示] YouTube Cookie %s：本条先按「免 Cookie 直取 → 音频转写」自动跑；"
+                          "配好 Cookie 后 YouTube 会优先走带 Cookie 直抓。\n" % word)
             if not self.guide_shown:
                 self.guide_shown = True
                 self.root.after(120, self._show_cookie_guide)
-            return
-
-        self.guide_shown = False
+        else:
+            self.guide_shown = False
         self.cookie_gate = False
         task = waiting[0]
         task["status"] = "running"
@@ -700,8 +710,8 @@ class App:
                         stopped = True
                         break
                     if idx + 1 < len(steps):
-                        self.push_log("\n[自动兜底] 现成字幕没拿到，自动下载音频并本地转写，无需手动选择"
-                                      "（不想等可点「停止」）。\n")
+                        self.push_log("\n[自动切换] 上一步没出稿，自动尝试：%s"
+                                      "（无需手动选择；不想等可点「停止」）。\n" % steps[idx + 1][0])
                 self.q.put(("task_done", tid, False, None, stopped))
             except Exception as e:
                 self.push_log("\n[界面异常] %s\n" % e)
@@ -790,8 +800,9 @@ class App:
         outer.pack(fill="both", expand=True)
         tk.Label(outer, text="YouTube 需要一次登录态 Cookie", font=(FONT, 15, "bold"),
                  bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(outer, text="队列里有 YouTube 链接，先配一次 Cookie 即可；B站视频不需要 Cookie。"
-                             "配好后会自动继续队列，不用再点开始。",
+        tk.Label(outer, text="队列里有 YouTube 链接：现在会自动按「有 Cookie 直抓 → 免 Cookie 直取 → 音频转写」跑；"
+                             "配好 Cookie 后每条 YouTube 都会优先走更稳的带 Cookie 直抓。B站视频不需要 Cookie，"
+                             "可按「免 Cookie 直取 → 有 Cookie 直抓 → 音频转写」自动跑。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"], wraplength=620,
                  justify="left").pack(anchor="w", pady=(6, 12))
 

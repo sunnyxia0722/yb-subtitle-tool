@@ -6,8 +6,9 @@
 
 策略（2026-12-24 定稿）：
   全自动链路，不读 stdin、不让用户在黑窗口选：
-    先秒抓现成字幕（YouTube 带 Cookie / B站匿名 API）；
-    抓不到自动下载音频并本地转写（--asr-only）；仍失败则打印诊断安静返回。
+    YouTube：有 Cookie 直抓字幕 → 免 Cookie 直取字幕 → 自动下载音频本地转写；
+    B站：免 Cookie 直取字幕 → 有 Cookie 直抓字幕 → 自动下载音频本地转写。
+  没配对应平台 Cookie 时跳过「有 Cookie」那一步；仍失败则打印诊断安静返回。
   GUI 与命令行共用同一套自动流程；多份 Cookie 按修改时间最新优先。
 """
 import os
@@ -366,9 +367,9 @@ def process(url):
     """完整跑一次任务，返回 (是否出稿, 新文件路径)。GUI 与命令行共用。
 
     自动链路（全程无需选择、不读 stdin）：
-      1) 先秒抓现成字幕（YouTube 带 Cookie / B站匿名 API）；
-      2) 抓不到就自动下载音频并本地转写；
-      3) 仍失败则打印诊断，安静返回。
+      YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 下载音频本地转写；
+      B站：免 Cookie 直取 → 有 Cookie 直抓 → 下载音频本地转写；
+      仍失败则打印诊断，安静返回。
     """
     global _stop_requested
     _stop_requested = False
@@ -383,17 +384,20 @@ def process(url):
 
     steps = []
     if platform == "youtube":
-        ready, _ = cookie_ready("youtube")
-        if ready:
+        if cookie_ready("youtube")[0]:
             cp = cookie_file("youtube")
-            print("[检测] 已找到 YouTube Cookie（%s），直接带 Cookie 抓字幕。" % os.path.basename(cp))
+            print("[检测] 已找到 YouTube Cookie（%s），优先带 Cookie 直抓字幕。" % os.path.basename(cp))
             steps.append(("方案 1：带 Cookie 直抓字幕（快，不下载音频）", ENGINE_A, ["--no-asr"]))
         else:
-            print("[检测] 未配置 YouTube Cookie，先用免 Cookie 方式尝试直取字幕。")
-            steps.append(("方案 1：免 Cookie 直取字幕（快）", ENGINE_A2, None))
+            print("[检测] 未配置 YouTube Cookie，先走免 Cookie 直取字幕；失败后再自动下载音频转写。")
+        steps.append(("方案 2：免 Cookie 直取字幕（快，不下载音频）", ENGINE_A2, None))
     else:
-        steps.append(("方案 1：B站字幕直取（免登录，不下载音频）", ENGINE_B, None))
-    steps.append(("自动兜底：下载音频并本地转写（无需手动选择）", ENGINE_A, ["--asr-only"]))
+        steps.append(("方案 1：B站免登录字幕直取（快，不下载音频）", ENGINE_B, None))
+        if cookie_ready("bilibili")[0]:
+            cp = cookie_file("bilibili")
+            print("[检测] 已找到 B站 Cookie（%s），免登录失败后带 Cookie 直抓字幕。" % os.path.basename(cp))
+            steps.append(("方案 2：带 B站 Cookie 直抓字幕（不下载音频）", ENGINE_A, ["--no-asr"]))
+    steps.append(("方案 3：自动下载音频并本地转写（无需手动选择）", ENGINE_A, ["--asr-only"]))
 
     ok, result = False, None
     for idx, (label, script, extra) in enumerate(steps):
@@ -401,7 +405,7 @@ def process(url):
         if ok or _stop_requested:
             break
         if idx + 1 < len(steps):
-            print("\n[自动兜底] 现成字幕没拿到，自动下载音频并本地转写，无需手动选择。")
+            print("\n[自动切换] 上一步没出稿，自动尝试：%s" % steps[idx + 1][0])
 
     if _stop_requested:
         return False, None
