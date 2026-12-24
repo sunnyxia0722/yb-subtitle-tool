@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-打包绿色版 zip（打包清单）：从「字幕工具-绿色版」文件夹生成 dist/字幕工具-绿色版.zip。
+打包绿色版 zip（打包清单）：从「字幕工具-绿色版」文件夹生成 dist/YB-Scribe-v<版本>-win64-portable.zip，
+并在 dist/SHA256SUMS.txt 写出压缩包校验值。
 规则：绿色、解压即用；排除真实 Cookie、用户产出、临时文件、个人配置，只保留程序与说明。
 清单集中在本文件顶部常量里，新增排除项只改这里；打包末尾做五项安全检查。
 用法：python pack.py
 """
 import os
 import sys
+import hashlib
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "字幕工具-绿色版")   # 仓库旁的绿色版文件夹
 DIST = os.path.join(HERE, "dist")
-OUT_ZIP = os.path.join(DIST, "字幕工具-绿色版.zip")
+VERSION = "1.1.0"                                             # 发版时与扩展 manifest.json 同步
+TOP_DIR = "字幕工具-绿色版"                                     # zip 内顶层目录：保持与旧版一致，覆盖解压无需重装扩展
+OUT_ZIP = os.path.join(DIST, "YB-Scribe-v%s-win64-portable.zip" % VERSION)
+SHA_FILE = os.path.join(DIST, "SHA256SUMS.txt")
 
 # 整段排除的目录（相对 SRC）
 EXCLUDE_DIRS = {
@@ -65,23 +70,31 @@ def main():
                 rel = os.path.relpath(full, SRC).replace(os.sep, "/")
                 if should_skip_rel(rel):
                     continue
-                z.write(full, rel)
+                z.write(full, TOP_DIR + "/" + rel)
                 count += 1
         for d in KEEP_EMPTY_DIRS:
-            z.writestr(d, "")
+            z.writestr(TOP_DIR + "/" + d, "")
     print("打包完成：", OUT_ZIP)
     print("文件数：", count)
     print("大小：%.1f MB" % (os.path.getsize(OUT_ZIP) / 1048576.0))
+    h = hashlib.sha256()
+    with open(OUT_ZIP, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    with open(SHA_FILE, "w", encoding="utf-8", newline="\n") as f:
+        f.write("%s  %s\n" % (h.hexdigest(), os.path.basename(OUT_ZIP)))
+    print("SHA-256：", h.hexdigest())
     # 五项安全检查：真实 Cookie / 用户输出 / 个人配置 / 临时区 / 废弃旧入口
     with zipfile.ZipFile(OUT_ZIP) as z:
-        names = z.namelist()
+        # 只检查真实文件，忽略 KEEP_EMPTY_DIRS 生成的空目录项
+        names = [n for n in z.namelist() if not n.endswith("/")]
         bad_cookie = [n for n in names
                       if "cookies" in n.lower() and n.lower().endswith(".txt")
                       and "说明" not in n]
         bad_out = [n for n in names if "/输出/" in n or "/音频/" in n or "/模型缓存/" in n]
         bad_cfg = [n for n in names if n.endswith("配置.json")]
         bad_tmp = [n for n in names if "/运行环境/_tmp/" in n]
-        bad_old = [n for n in names if n in OBSOLETE_FILES]
+        bad_old = [n for n in names if n.split("/", 1)[-1] in OBSOLETE_FILES]
         print("安全检查：Cookie=%s / 输出音频模型=%s / 个人配置=%s / 临时区=%s / 旧入口=%s" % (
             "干净" if not bad_cookie else "泄露 " + str(bad_cookie),
             "干净" if not bad_out else "泄露 " + str(bad_out[:5]),

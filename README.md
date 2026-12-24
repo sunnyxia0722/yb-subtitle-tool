@@ -13,7 +13,7 @@
 
 ## 快速开始
 
-1. 下载 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases/latest) 的最新 `字幕工具-绿色版.zip`，解压到任意文件夹（路径建议纯中文或纯英文均可，不要放在需要管理员权限的目录）。
+1. 下载 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases/latest) 的最新 `YB-Scribe-v<版本>-win64-portable.zip`（附 `SHA256SUMS.txt` 校验文件），解压后得到「字幕工具-绿色版」文件夹；可直接覆盖到旧版目录，扩展无需重装。路径不要放在需要管理员权限的目录。
 2. 双击 **`启动 YB Scribe.vbs`**（不闪黑框；同目录 `启动 YB Scribe.bat` 功能相同）。
 3. 一行一个粘贴 YouTube / B站 链接，点「开始队列」；完成后在任务行点「查看」取稿，文件也保存在 `输出/`。
 
@@ -86,7 +86,7 @@ A：SenseVoice 支持中 / 英 / 日 / 韩 / 粤，自动判语言；口音重�
 - 仅支持 Windows（绿色版内置 Windows 版 Python / Node）。
 - 受 DRM 保护、会员专属、私密或已删除的视频无法获取字幕或音频。
 - 出口 IP 被 YouTube 风控时直抓字幕会失败，只能靠音频转写或换网络。
-- 未做代码签名，首次运行可能出现 SmartScreen 提示，选择「仍要运行」即可；可从 Release 附带的 SHA-256 校验文件核对包完整性。
+- 未做代码签名，首次运行可能出现 SmartScreen 提示，选择「仍要运行」即可；可用 Release 附带的 `SHA256SUMS.txt` 核对下载包（PowerShell：`Get-FileHash <zip文件路径> -Algorithm SHA256`）。
 
 ## 授权
 
