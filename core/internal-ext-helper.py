@@ -6,17 +6,26 @@ Chrome / Edge 不允许外部程序直接把扩展装进日常 profile（--load-
 user-data-dir 无效，企业策略要写注册表且需管理员），所以最后一步必须由用户在
 「加载已解压的扩展程序」时选一次文件夹。本模块把这一步也自动化掉：
 
-1. 激活目标浏览器窗口，在地址栏直接输入 chrome://extensions 或 edge://extensions
-   （Chrome 已运行时命令行传 chrome:// 会被静默忽略，必须走地址栏）；
-2. 通过 Windows UI Automation 按**控件名称精确匹配**，自动打开「开发者模式」开关
-   并点击「加载已解压的扩展程序」按钮（绝不按坐标盲点，绝不点「移除」等按钮）；
+1. **单独新开一个浏览器窗口**（--new-window，仍是同一个日常配置文件，所以登录态
+   不变、扩展装完即可读到已登录的 YouTube Cookie），绝不切换/改写用户当前窗口的
+   任何标签页；Chrome 已运行时命令行传 chrome:// 会被静默忽略，所以只在新窗口的
+   地址栏输入 chrome://extensions 或 edge://extensions；
+2. 通过 Windows UI Automation **只锁定这个新窗口的 HWND**，按控件名称精确匹配，
+   自动打开「开发者模式」开关并点击「加载已解压的扩展程序」按钮（绝不按坐标盲点，
+   绝不碰用户原来的窗口，绝不点「移除」等按钮）；
 3. 把包内「扩展」文件夹路径复制到剪贴板，并后台监听 Windows 原生「选择文件夹」
-   对话框（#32770，标题匹配），自动把路径填进地址框并点确认；
-4. UIA 识别不到控件时不盲点，降级为清晰的手动指引，Ctrl+V 回车即可兜底。
+   对话框（#32770，标题匹配且归属目标浏览器进程），自动把路径填进地址框并点确认；
+4. 成功后只关闭我们新开的这个窗口，用户原来的浏览器窗口保持原样；
+   识别不到控件时不盲点，保留新窗口并给出清晰的手动指引，Ctrl+V 回车即可兜底。
+
+为什么不是「另起一个独立 user-data-dir 的 Chrome 实例」：
+扩展是按 profile 安装的，独立目录等于一个没登录过 YouTube 的全新浏览器，
+那样扩展读不到登录态，与「复用日常已登录浏览器」的目标冲突。所以采用
+「同一 profile + 独立新窗口」，既零干扰又保留登录态。
 
 安全边界：
 - 只监听用户点按钮后 300 秒内的「选择文件夹」标准对话框；
-- 只按精确控件名操作 Chrome/Edge 扩展页，不注入浏览器、不写注册表、不模拟坐标点击；
+- 只按精确控件名操作新窗口的扩展页，不注入浏览器、不写注册表、不模拟坐标点击；
 - 「开发者模式」仅在明确读到 ToggleState=Off 时才打开，不会把已开启的关掉。
 """
 import ctypes
@@ -37,6 +46,7 @@ WM_SETTEXT = 0x000C
 WM_COMMAND = 0x0111
 BM_CLICK = 0x00F5
 IDOK = 1
+WM_CLOSE = 0x0010
 SW_RESTORE = 9
 VK_MENU = 0x12
 VK_CONTROL = 0x11
@@ -99,14 +109,24 @@ def _top_windows():
     return out
 
 
-def find_folder_dialog():
-    """找到当前可见的 Windows 原生「选择文件夹」对话框，没有返回 None。"""
+def find_folder_dialog(procname=None):
+    """找到当前可见的 Windows 原生「选择文件夹」对话框，没有返回 None。
+
+    传入 procname 时只认属于目标浏览器进程的对话框，避免误填用户自己打开的文件框。
+    """
+    pids = _proc_ids(procname) if procname else None
     for h in _top_windows():
         if _class(h) != "#32770":
             continue
         t = _text(h)
-        if any(key in t for key in DIALOG_TITLES):
-            return h
+        if not any(key in t for key in DIALOG_TITLES):
+            continue
+        if pids is not None:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            if pid.value not in pids:
+                continue
+        return h
     return None
 
 
@@ -142,12 +162,12 @@ def fill_folder_dialog(dlg, path):
     return True
 
 
-def watch_dialog(path, timeout=90, on_status=None):
+def watch_dialog(path, timeout=90, on_status=None, procname=None, on_done=None):
     """后台监听「选择文件夹」对话框，弹出后自动填入 path 并确认。"""
     end = time.time() + timeout
     done = False
     while time.time() < end:
-        dlg = find_folder_dialog()
+        dlg = find_folder_dialog(procname)
         if dlg:
             try:
                 ok = fill_folder_dialog(dlg, path)
@@ -159,6 +179,11 @@ def watch_dialog(path, timeout=90, on_status=None):
             except Exception:
                 pass
         time.sleep(0.4)
+    if done and on_done:
+        try:
+            on_done()
+        except Exception:
+            pass
     if not done and on_status:
         on_status("若出现了文件夹选择框：直接按 Ctrl+V 回车即可（路径已复制好）。")
 
@@ -426,33 +451,73 @@ def _navigate_ext_page(hwnd, url):
     time.sleep(1.8)
 
 
-def open_ext_page(browser_key, exe):
-    """打开扩展管理页。
+def _wait_new_window(procname, before, timeout=12):
+    """等待目标浏览器出现一个全新的顶层窗口，返回其 HWND。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        new = [h for h in _browser_windows(procname) if h not in before]
+        if new:
+            return new[0]
+        time.sleep(0.35)
+    return None
 
-    Chrome 已运行时，命令行传 chrome://extensions 会被静默忽略（只激活旧窗口），
-    所以必须切到浏览器窗口、在地址栏输入内部 URL。
+
+def _launch_new_window(exe, url, procname, before):
+    """用 --new-window 在同一 profile 里新开独立窗口（不碰已有窗口与标签页）。"""
+    try:
+        subprocess.Popen([exe, "--new-window", url], cwd=os.path.dirname(exe))
+    except Exception:
+        return None
+    return _wait_new_window(procname, before, timeout=12)
+
+
+def _new_window_via_hotkey(procname, before):
+    """命令行未生效时：激活一个已有窗口，按 Ctrl+N 新开同 profile 窗口。"""
+    existing = _browser_windows(procname)
+    if not existing:
+        return None
+    _activate(existing[0])
+    _ctrl_tap(ord("N"))
+    return _wait_new_window(procname, before, timeout=8)
+
+
+def open_ext_page(browser_key, exe):
+    """在同一 profile 里单独新开一个窗口打开扩展管理页，返回新窗口 HWND（失败 None）。
+
+    绝不改写用户当前窗口的标签页：Chrome 已运行时命令行传 chrome:// 会被静默忽略，
+    所以先用 --new-window 拽出独立窗口，再只在这个新窗口的地址栏输入内部 URL。
+    同一 profile 保证：扩展装在日常已登录 YouTube 的浏览器里，登录态不受影响。
     """
     url = EXT_PAGES.get(browser_key, "chrome://extensions")
     procname = PROC_NAMES.get(browser_key, "chrome")
-    hwnds = _browser_windows(procname)
-    if not hwnds:
+    before = set(_browser_windows(procname))
+    hwnd = _launch_new_window(exe, url, procname, before)
+    if not hwnd:
+        hwnd = _new_window_via_hotkey(procname, before)
+    if not hwnd:
         try:
-            subprocess.Popen([exe], cwd=os.path.dirname(exe))
+            subprocess.Popen([exe, "--new-window"], cwd=os.path.dirname(exe))
         except Exception:
-            return False
-        for _ in range(30):
-            time.sleep(0.5)
-            hwnds = _browser_windows(procname)
-            if hwnds:
-                break
-    if not hwnds:
-        return False
-    hwnd = hwnds[0]
+            return None
+        hwnd = _wait_new_window(procname, before, timeout=15)
+    if not hwnd:
+        return None
     _navigate_ext_page(hwnd, url)
     if not any(k in _text(hwnd) for k in ("扩展", "Extensions", "扩展程序")):
         # 偶尔首次按键丢失，再补一次
         _navigate_ext_page(hwnd, url)
-    return True
+    return hwnd
+
+
+def close_helper_window(hwnd):
+    """只关闭本工具新开的辅助窗口，绝不碰用户原有窗口。"""
+    try:
+        if hwnd and user32.IsWindow(hwnd):
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def reveal_extension_dir():
@@ -484,17 +549,12 @@ $loadNames = @('加载已解压的扩展程序', '加载已解压扩展', '加�
 $menuNames = @('“扩展”菜单', '扩展菜单', '扩展程序菜单', 'Extensions menu')
 
 function Get-ExtElements {
-    $res = @()
-    $procs = Get-Process -Name __PROCNAME__ -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-    foreach ($p in $procs) {
-        $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
-        $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $c)
-        foreach ($w in $wins) {
-            try { $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond) } catch { continue }
-            foreach ($e in $all) { $res += $e }
-        }
-    }
-    return ,$res
+    # 只扫描本工具单独新开的那个扩展窗口，绝不碰用户原来的浏览器窗口
+    try {
+        $w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]__HWND__)
+        if ($null -eq $w) { return @() }
+        return ,$w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond)
+    } catch { return @() }
 }
 
 function Find-Button($all, $names) {
@@ -566,14 +626,17 @@ try {
 '''
 
 
-def auto_click_ext_page(browser_key, timeout=25):
-    """用 UIA 按精确控件名自动开「开发者模式」并点「加载已解压的扩展程序」。
+def auto_click_ext_page(browser_key, hwnd, timeout=25):
+    """在新开的扩展窗口里用 UIA 按精确控件名自动开「开发者模式」并点「加载已解压」。
 
-    返回 (ok, msg)。识别不到控件时不盲点，交给手动 + 剪贴板兜底。
+    hwnd 必填：只操作这个独立窗口，绝不扫描用户原来的窗口。识别不到控件时不盲点，
+    交给手动 + 剪贴板兜底。返回 (ok, msg)。
     """
     import base64
-    procname = PROC_NAMES.get(browser_key, "chrome")
-    script = PS_AUTO_SCRIPT.replace("__PROCNAME__", procname).replace("__TIMEOUT__", str(timeout))
+    if not hwnd:
+        return False, "没有独立的扩展窗口，为避免干扰你当前的浏览器，已跳过自动点击。"
+    script = (PS_AUTO_SCRIPT.replace("__HWND__", str(int(hwnd)))
+              .replace("__TIMEOUT__", str(timeout)))
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:
         p = subprocess.run(
@@ -599,29 +662,23 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationClient')
 [void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationTypes')
-$root = [System.Windows.Automation.AutomationElement]::RootElement
+$trueCond = [System.Windows.Automation.Condition]::TrueCondition
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $reloadNames = @('重新加载', '重新载入', 'Reload')
 $deadline = (Get-Date).AddSeconds(__TIMEOUT__)
 $target = $null; $count = 0
 while ((Get-Date) -lt $deadline) {
+    # 只扫描本工具单独新开的那个扩展窗口，绝不碰用户原来的浏览器窗口
+    $w = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]__HWND__)
+    if ($null -eq $w) { Start-Sleep -Milliseconds 500; continue }
+    try { $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond) } catch { Start-Sleep -Milliseconds 500; continue }
     $cands = @()
-    $procs = Get-Process -Name __PROCNAME__ -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-    foreach ($p in $procs) {
-        $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
-        foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $c)) {
-            foreach ($nm in $reloadNames) {
-                try {
-                    $nc = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $nm)
-                    foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $nc)) {
-                        try {
-                            if ($e.Current.ControlType.ProgrammaticName -ne 'ControlType.Button') { continue }
-                            $cands += $e
-                        } catch {}
-                    }
-                } catch {}
-            }
-        }
+    foreach ($e in $all) {
+        try {
+            if ($e.Current.ControlType.ProgrammaticName -ne 'ControlType.Button') { continue }
+            if ($reloadNames -notcontains $e.Current.Name) { continue }
+            $cands += $e
+        } catch {}
     }
     if ($cands.Count -gt 0) {
         $count = $cands.Count
@@ -670,11 +727,13 @@ try {
 '''
 
 
-def auto_reload_ext(browser_key, timeout=12):
-    """自动点扩展卡片上的「重新加载」，让磁盘上的新版本扩展生效。返回 (ok, msg)。"""
+def auto_reload_ext(browser_key, hwnd, timeout=12):
+    """只在新开的扩展窗口里点「重新加载」，让磁盘上的新版本扩展生效。返回 (ok, msg)。"""
     import base64
-    procname = PROC_NAMES.get(browser_key, "chrome")
-    script = PS_RELOAD_SCRIPT.replace("__PROCNAME__", procname).replace("__TIMEOUT__", str(timeout))
+    if not hwnd:
+        return False, "没有独立的扩展窗口，为避免干扰你当前的浏览器，已跳过自动重新加载。"
+    script = (PS_RELOAD_SCRIPT.replace("__HWND__", str(int(hwnd)))
+              .replace("__TIMEOUT__", str(timeout)))
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:
         p = subprocess.run(
@@ -693,21 +752,23 @@ def auto_reload_ext(browser_key, timeout=12):
 
 
 def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
-    """一键：打开扩展页 + 自动点开发者模式与加载已解压 + 复制路径 + 自动填文件夹框。
+    """一键：单独新开窗口打开扩展页 + 自动点开发者模式与加载已解压 + 复制路径 + 自动填文件夹框。
 
     set_clipboard 由 GUI 主线程传入（tkinter 剪贴板只能在主线程操作）。
-    所有浏览器/UI 操作放后台线程，不阻塞界面。
+    所有浏览器/UI 操作放后台线程，不阻塞界面；全程不改动用户当前窗口的标签页。
     """
     if not os.path.isdir(EXT_DIR):
         if on_status:
             on_status("没找到包内「扩展」文件夹，请检查绿色版是否完整解压。")
         return False
+    procname = PROC_NAMES.get(browser_key, "chrome")
+
     def worker():
         try:
-            opened = open_ext_page(browser_key, exe)
+            hwnd = open_ext_page(browser_key, exe)
         except Exception as e:
             if on_status:
-                on_status("打开扩展页失败：%s" % str(e)[:100])
+                on_status("新开扩展窗口失败：%s" % str(e)[:100])
             return
         # 打开扩展页时用剪贴板输入了内部 URL，这里把扩展文件夹路径放回去
         if set_clipboard:
@@ -715,18 +776,26 @@ def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
                 set_clipboard(EXT_DIR)
             except Exception:
                 pass
-        if not opened:
+        if not hwnd:
             if on_status:
-                on_status("没找到浏览器窗口，请手动在地址栏输入 chrome://extensions 后开启开发者模式。")
+                on_status("没能新开独立扩展窗口；为避免打乱你当前的浏览器，已停止自动操作。")
             return
         if on_status:
-            on_status("已打开扩展页，正在自动开启「开发者模式」并点「加载已解压的扩展程序」…")
+            on_status("已单独新开一个浏览器窗口（不动你原来的标签页），正在自动开启「开发者模式」并点「加载已解压的扩展程序」…")
+        dialog_done = threading.Event()
         # 监听窗口提前启动，覆盖整个流程（5 分钟），防止用户操作慢导致超时
-        threading.Thread(target=watch_dialog, args=(EXT_DIR, 300, on_status),
+        threading.Thread(target=watch_dialog,
+                         args=(EXT_DIR, 300, on_status),
+                         kwargs={"procname": procname, "on_done": dialog_done.set},
                          name="yb-ext-dialog", daemon=True).start()
-        ok, msg = auto_click_ext_page(browser_key, timeout=25)
+        ok, msg = auto_click_ext_page(browser_key, hwnd, timeout=25)
         if on_status:
             on_status(msg)
+        if ok:
+            # 等文件夹框确实被自动填完，再关掉我们新开的辅助窗口；失败则保留窗口供手动兜底
+            if dialog_done.wait(10):
+                time.sleep(0.6)
+                close_helper_window(hwnd)
 
     threading.Thread(target=worker, name="yb-ext-install", daemon=True).start()
     return True

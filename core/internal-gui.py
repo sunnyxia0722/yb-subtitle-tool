@@ -1563,6 +1563,7 @@ class App:
         label(bc, "在下方选择你平时已登录 YouTube 的浏览器（自动检测本机已装浏览器并标注登录状态），"
                   "加载一次包内「扩展」文件夹，扩展每 30 秒校验、YouTube/Google 登录态变化后即时自动送给本软件。不用另输账号密码、"
                   "不用手动导出 cookies.txt；同一浏览器只装一次，重复点「一键安装扩展」会先检测并提醒，不会重复安装。"
+                  "装卸/重载全程会单独新开一个浏览器窗口完成，不改动你当前窗口的任何标签页（仍用同一配置文件，登录态不变）。"
                   "重要：Chrome / Edge 规定「加载已解压」的扩展必须保持「开发者模式」开启才会运行，"
                   "装完不能关（关掉会停用扩展，不会卸载）；扩展权限已最小化（只取 youtube.com / google.com，"
                   "只走本机 127.0.0.1 + 配对码），随时可在扩展页移除。",
@@ -1586,9 +1587,9 @@ class App:
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
             "1. 在下拉框选你已登录 YouTube 的浏览器（已自动标注推荐），点「一键安装扩展」",
-            "2. 自动打开该浏览器扩展页、尝试自动点「开发者模式」和「加载已解压的扩展程序」、自动填好路径",
-            "3. 若界面没被自动点中：点【扩展页右上角】的「开发者模式」开关（不是 Chrome 三点菜单）→ 页面左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
-            "4. 扩展图标出现 ✓ 即同步成功；不想用了点「卸载扩展」→ 扩展页点一次「移除」",
+            "2. 会单独新开一个浏览器窗口（不干扰你当前标签页，登录态照旧），自动点「开发者模式」和「加载已解压的扩展程序」、自动填好路径，完成后自动关掉这个临时窗口",
+            "3. 若临时窗口里没被自动点中：点该窗口【扩展页右上角】的「开发者模式」开关（不是 Chrome 三点菜单）→ 页面左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
+            "4. 扩展图标出现 ✓ 即同步成功；不想用了点「卸载扩展」→ 在打开的新窗口点一次「移除」",
         ):
             label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
         self._refresh_bridge_card()
@@ -1725,12 +1726,12 @@ class App:
             messagebox.showwarning("找不到扩展目录", "扩展文件夹不存在：%s" % bridge.EXT_DIR)
 
     def on_open_extensions_page(self, browser_key=None):
-        """直接用对应浏览器 exe 打开扩展管理页。
+        """用对应浏览器单独新开一个窗口打开扩展管理页，不动用户当前窗口的标签页。
 
         Windows 的 ShellExecute 不认识 chrome:// / edge:// 协议，交给 webbrowser.open
         会报「无法打开此 'chrome' 链接，你的设备需要一个新应用才能打开此链接」；
         而 Chrome 已运行时命令行传 chrome:// 也会被静默忽略，所以由 ext_helper
-        切到浏览器窗口、在地址栏直接输入内部 URL。
+        先 --new-window 拽出同配置的独立窗口，再只在这个新窗口的地址栏输入内部 URL。
         """
         keys = [browser_key] if browser_key else [k for _, k, _, mode, _ in self.window_browsers if mode == "cdp"]
         for key in keys:
@@ -1738,8 +1739,8 @@ class App:
             if not exe:
                 continue
             try:
-                ext_helper.open_ext_page(key, exe)
-                return
+                if ext_helper.open_ext_page(key, exe):
+                    return
             except Exception:
                 continue
         messagebox.showinfo(
@@ -1769,20 +1770,25 @@ class App:
             return
 
         def worker():
+            hwnd = None
             try:
-                ext_helper.open_ext_page(browser_key, exe)
-                ok, msg = ext_helper.auto_reload_ext(browser_key, timeout=12)
+                hwnd = ext_helper.open_ext_page(browser_key, exe)
+                if not hwnd:
+                    self.q.put(("ext_status", "没能新开独立扩展窗口；为避免打乱你当前的浏览器，已停止自动操作。"))
+                    return
+                ok, msg = ext_helper.auto_reload_ext(browser_key, hwnd, timeout=12)
                 self.q.put(("ext_status", msg))
                 if ok:
-                    time.sleep(2)
-                    self.q.put(("ext_status", "扩展已重新加载，约 3 秒内会自动同步一次登录态。"))
+                    time.sleep(1.5)
+                    ext_helper.close_helper_window(hwnd)
+                    self.q.put(("ext_status", "扩展已重新加载，独立窗口已关闭，约 3 秒内会自动同步一次登录态。"))
             except Exception as e:
                 self.q.put(("ext_status", "重新加载扩展失败：%s" % str(e)[:100]))
 
         threading.Thread(target=worker, name="yb-ext-reload", daemon=True).start()
 
     def on_one_click_ext(self, browser_key=None):
-        """一键安装扩展：按所选浏览器自动开扩展页、点开发者模式与加载已解压、自动填路径。"""
+        """一键安装扩展：在所选浏览器单独新开窗口、自动点开发者模式与加载已解压、自动填路径。"""
         if not browser_key:
             browser_key = self.ext_browser_map.get(self.ext_browser_var.get())
         if not browser_key:
