@@ -787,24 +787,24 @@ class App:
         self._sync_browser_hint()
 
     def _sync_browser_hint(self):
-        """推荐用「方式零」扩展直接复用日常已登录浏览器；小窗口只作扩展未装时的兜底。"""
+        """登录态二选一（方式 A 扩展复用 / 方式 B 独立窗口登录一次）；浏览器小窗口只作方案 4 的执行器。"""
         if not hasattr(self, "browser_hint"):
             return
         choice = self._browser_choice_key()
         meta = next((x for x in self.window_browsers if x[1] == choice), None)
         st = bridge.status()
         if st.get("last_sync"):
-            prefix = "● 已通过扩展复用你日常 %s 的登录态，不必弹小窗。" % (st.get("browser") or "浏览器")
+            prefix = "● 已通过方式 A 复用你日常 %s 的登录态，不必另登账号。" % (st.get("browser") or "浏览器")
         else:
-            prefix = "● 想免重登：到「Cookie 设置」加载一次包内扩展，直接复用日常 Chrome/Edge 登录态（推荐）。"
+            prefix = "● 登录态二选一：方式 A 装一次扩展复用日常登录态（免输密码），或方式 B 独立窗口登录一次（免装扩展），都在「Cookie 设置」页。"
         if meta and meta[3] == "cdp":
-            text = (prefix + " 当前兜底窗口选的是 %s：仅当扩展未连接、前三路都失败时才弹独立窗口。"
+            text = (prefix + " 方案 4 的受控窗口选的是 %s：前三路都失败时自动弹出，完成登录/验证后取稿。"
                     % meta[0])
         elif meta:
-            text = (prefix + " 当前兜底窗口选的是 %s：仅打开手动验证窗口，需自行登录并复制字幕。"
+            text = (prefix + " 方案 4 的窗口选的是 %s：仅打开手动验证窗口，需自行登录并复制字幕。"
                     % meta[0])
         else:
-            text = (prefix + " 当前兜底窗口选的是系统默认浏览器（%s）：仅打开手动验证窗口。"
+            text = (prefix + " 方案 4 的窗口选的是系统默认浏览器（%s）：仅打开手动验证窗口。"
                     % (self.default_browser or "任意浏览器"))
         self.browser_hint.configure(text=text)
 
@@ -1131,9 +1131,9 @@ class App:
         card0.pack_card(fill="x", pady=(0, 12))
         c0g = tk.Frame(card0, padx=18, pady=14)
         c0g.pack(fill="x")
-        label(c0g, "方式零 · 复用日常浏览器登录态（免重登，推荐）", 11, True, C["primary"]).pack(anchor="w")
+        label(c0g, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
         label(c0g, "在已登录 YouTube 的 Chrome / Edge 加载一次包内「扩展」，登录态自动同步给本软件，"
-                   "以后不用再登录、也不用手动导 Cookie。",
+                   "不用另输账号密码、不用手动导 Cookie。",
               9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 8))
         for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
             if cdp.find_browser(bkey):
@@ -1146,12 +1146,12 @@ class App:
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
         has_browser = bool(self.available_browsers)
-        label(c1, "方式一 · 独立窗口一键登录（兜底，需在此窗口登录一次）" if has_browser
-              else "方式一 · 一键登录（当前电脑不可用）", 11, True).pack(anchor="w")
+        label(c1, "方式 B · 独立窗口登录一次（不想装扩展选这条）" if has_browser
+              else "方式 B · 一键登录（当前电脑不可用）", 11, True).pack(anchor="w")
         if has_browser:
             names = " / ".join(b[0] for b in self.available_browsers)
-            label(c1, "仅支持主流浏览器 %s：打开独立登录窗口（不碰你日常浏览器、不装插件），"
-                      "登录一次 YouTube 后自动保存 Cookie 并继续队列。" % names,
+            label(c1, "仅支持主流浏览器 %s：打开独立窗口输入一次 Google 账号密码（不碰你日常浏览器、不装插件），"
+                      "之后自动保存并长期复用，登录完继续队列。" % names,
                   9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 10))
             r1 = tk.Frame(c1, bg=C["card"])
             r1.pack(fill="x")
@@ -1622,18 +1622,19 @@ class App:
         p = self._page("Cookie")
         inner = scrollable(p)
         tk.Label(inner, text="Cookie 设置", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(inner, text="YouTube 需要一次登录态 Cookie。全部在本页完成，不用手动改 TXT 文件。",
+        tk.Label(inner, text="YouTube 需要一次登录态。下面「方式 A / 方式 B」二选一即可，不用都配；"
+                             "全部在本页完成，不用手动改 TXT 文件。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
-        # 方式零：用官方扩展直接复用日常浏览器已登录的 YouTube 会话，免小窗重登
+        # 方式 A：用自带扩展直接复用日常浏览器已登录的 YouTube 会话，免登录
         bcard = Card(inner)
         bcard.pack_card(fill="x", pady=(0, 12))
         bc = tk.Frame(bcard, padx=18, pady=14)
         bc.pack(fill="x")
-        label(bc, "方式零 · 日常浏览器自动同步（免重登，推荐）", 11, True, C["primary"]).pack(anchor="w")
-        label(bc, "在你已经登录 YouTube 的 Chrome / Edge 里加载一次包内「扩展」文件夹，"
-                  "扩展每 3 分钟把当前登录态自动送给本软件。以后不弹小窗、不用重新登录、不用手动导出 cookies.txt，"
-                  "只走本机 127.0.0.1，不上传外网。",
+        label(bc, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
+        label(bc, "在你已经登录 YouTube 的那个 Chrome / Edge 里加载一次包内「扩展」文件夹，"
+                  "扩展每 3 分钟把当前登录态自动送给本软件。不用另输账号密码、不用手动导出 cookies.txt；"
+                  "只装在你选的这一个浏览器里，不写系统、不装第二个浏览器，随时可在扩展页移除，只走本机 127.0.0.1，不上传外网。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
@@ -1671,13 +1672,14 @@ class App:
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
         has_browser = bool(self.available_browsers)
-        label(c1, "方式一 · 独立窗口一键登录（兜底，需在此窗口登录一次）" if has_browser
-              else "方式一 · 一键登录（未检测到适配浏览器）", 11, True).pack(anchor="w")
+        label(c1, "方式 B · 独立窗口登录一次（免扩展，不想装插件选这条）" if has_browser
+              else "方式 B · 一键登录（未检测到适配浏览器）", 11, True).pack(anchor="w")
         if has_browser:
             names = " / ".join(b[0] for b in self.available_browsers)
-            desc = ("仅支持主流浏览器 %s：打开独立登录窗口（不碰你日常浏览器、不装插件、不改加密设置），"
-                    "登录一次 YouTube 后自动保存并关闭窗口。已有有效 Cookie 时按钮自动置灰，"
-                    "失效或换账号才需点「更换 Cookie」。登录窗口会自动沿用代理设置。" % names)
+            desc = ("仅支持主流浏览器 %s：点按钮后弹出软件自己的独立窗口打开 YouTube，"
+                    "在这个窗口里输入一次 Google 账号密码（Google 要求本人登录，任何工具都无法代输），"
+                    "登录成功后自动保存登录态并关窗，以后长期复用；不碰你日常浏览器、不装插件、不改加密设置。"
+                    "已有有效 Cookie 时按钮自动置灰，失效或换账号才需点「更换 Cookie」。登录窗口自动沿用代理设置。" % names)
         else:
             desc = ("未检测到 Chrome / Edge，本方式不可用。不需要安装浏览器，请直接用下方方式二："
                     "装扩展导出 cookies.txt 后导入即可（任意主流浏览器都行）。")
@@ -1709,7 +1711,7 @@ class App:
         card2.pack_card(fill="x", pady=(0, 12))
         c2 = tk.Frame(card2, padx=18, pady=14)
         c2.pack(fill="x")
-        label(c2, "方式二 · 备用：导入 cookies.txt（方式一不可用时）", 11, True).pack(anchor="w")
+        label(c2, "备用 · 导入 cookies.txt（方式 A / B 都不方便时用）", 11, True).pack(anchor="w")
         label(c2, "用扩展导出一次 cookies.txt 后，粘贴全文、选文件或点「从下载文件夹读取」，自动校验并替换旧 Cookie。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         r2 = tk.Frame(c2, bg=C["card"])
@@ -1742,7 +1744,7 @@ class App:
         self.btn_browser_import.pack(side="left", padx=(8, 0))
         self.browser_status = label(c3, "", 9, color=C["muted"], wraplength=820)
         self.browser_status.pack(anchor="w", pady=(6, 0))
-        label(c3, "手动导出 cookies.txt 的步骤（仅当方式一、Firefox 都不可用时）：", 9, color=C["muted"]).pack(anchor="w", pady=(10, 0))
+        label(c3, "手动导出 cookies.txt 的步骤（仅当方式 A、B 和 Firefox 都不可用时）：", 9, color=C["muted"]).pack(anchor="w", pady=(10, 0))
         for step in (
             "1. 浏览器装扩展「Get cookies.txt LOCALLY」，并登录 YouTube",
             "2. 打开 youtube.com/robots.txt，点扩展选 Netscape 格式导出",
