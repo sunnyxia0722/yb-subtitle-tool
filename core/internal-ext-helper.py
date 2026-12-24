@@ -7,14 +7,16 @@ user-data-dir 无效，企业策略要写注册表且需管理员），所以最
 「加载已解压的扩展程序」时选一次文件夹。本模块把这一步也自动化掉：
 
 1. 用浏览器 exe 直接打开 chrome://extensions 或 edge://extensions；
-2. 用资源管理器定位并选中包内「扩展」文件夹，同时把路径复制到剪贴板；
-3. 后台短时监听 Windows 原生「选择文件夹」对话框（#32770，标题匹配），
-   自动把路径填进地址框并点确认；识别失败时路径已在剪贴板，Ctrl+V 回车即可。
+2. 通过 Windows UI Automation 按**控件名称精确匹配**，自动打开「开发者模式」开关
+   并点击「加载已解压的扩展程序」按钮（绝不按坐标盲点，绝不点「移除」等按钮）；
+3. 把包内「扩展」文件夹路径复制到剪贴板，并后台监听 Windows 原生「选择文件夹」
+   对话框（#32770，标题匹配），自动把路径填进地址框并点确认；
+4. UIA 识别不到控件时不盲点，降级为清晰的手动指引，Ctrl+V 回车即可兜底。
 
 安全边界：
-- 只监听用户点按钮后 90 秒内的「选择文件夹」标准对话框；
-- 只向标题匹配的对话框发送 WM_SETTEXT / BM_CLICK，不碰其它窗口、不注入浏览器、
-  不写注册表、不模拟鼠标点击网页内容。
+- 只监听用户点按钮后 300 秒内的「选择文件夹」标准对话框；
+- 只按精确控件名操作 Chrome/Edge 扩展页，不注入浏览器、不写注册表、不模拟坐标点击；
+- 「开发者模式」仅在明确读到 ToggleState=Off 时才打开，不会把已开启的关掉。
 """
 import ctypes
 import os
@@ -153,11 +155,106 @@ def reveal_extension_dir():
         return False
 
 
+# 用 Windows 自带 PowerShell + UIAutomationClient 按控件名精确操作扩展页。
+# 只点精确匹配的「开发者模式」开关与「加载已解压的扩展程序」按钮，不按坐标盲点。
+PS_AUTO_SCRIPT = r'''
+$ErrorActionPreference = 'Stop'
+[void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationClient')
+[void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationTypes')
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$trueCond = [System.Windows.Automation.Condition]::TrueCondition
+$devNames = @('开发者模式', '开发人员模式', 'Developer mode')
+$loadNames = @('加载已解压的扩展程序', '加载解压缩的扩展', 'Load unpacked')
+
+function Find-ExtControls {
+    $dev = $null; $load = $null
+    $procs = Get-Process -Name __PROCNAME__ -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+    foreach ($p in $procs) {
+        $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
+        $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $c)
+        foreach ($w in $wins) {
+            try { $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond) } catch { continue }
+            foreach ($e in $all) {
+                try { $n = $e.Current.Name } catch { continue }
+                if (-not $dev -and $devNames -contains $n) { $dev = $e }
+                if (-not $load -and $loadNames -contains $n) { $load = $e }
+            }
+        }
+    }
+    return ,@($dev, $load)
+}
+
+$deadline = (Get-Date).AddSeconds(__TIMEOUT__)
+$found = @($null, $null)
+while ((Get-Date) -lt $deadline) {
+    $found = Find-ExtControls
+    if ($found[0] -or $found[1]) { break }
+    Start-Sleep -Milliseconds 500
+}
+$dev = $found[0]
+if ($dev) {
+    try {
+        $tp = $dev.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::Off) {
+            $tp.Toggle()
+            Write-Output 'DEV_ON'
+        } else {
+            Write-Output 'DEV_ALREADY_ON'
+        }
+        Start-Sleep -Milliseconds 900
+    } catch {
+        Write-Output 'DEV_UNKNOWN'
+    }
+}
+$deadline2 = (Get-Date).AddSeconds(8)
+$load = $null
+while ((Get-Date) -lt $deadline2) {
+    $found = Find-ExtControls
+    $load = $found[1]
+    if ($load) { break }
+    Start-Sleep -Milliseconds 400
+}
+if (-not $load) { Write-Output 'NO_LOAD_BUTTON'; exit 2 }
+try {
+    $ip = $load.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $ip.Invoke()
+    Write-Output 'LOAD_CLICKED'
+} catch {
+    Write-Output 'LOAD_INVOKE_FAILED'; exit 3
+}
+'''
+
+
+def auto_click_ext_page(browser_key, timeout=25):
+    """用 UIA 按精确控件名自动开「开发者模式」并点「加载已解压的扩展程序」。
+
+    返回 (ok, msg)。识别不到控件时不盲点，交给手动 + 剪贴板兜底。
+    """
+    import base64
+    procname = "msedge" if browser_key == "edge" else "chrome"
+    script = PS_AUTO_SCRIPT.replace("__PROCNAME__", procname).replace("__TIMEOUT__", str(timeout))
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        p = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            capture_output=True, timeout=timeout + 15,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+        out = (p.stdout or b"").decode("utf-8", "replace").strip()
+    except Exception as e:
+        return False, "自动点击不可用（%s）" % str(e)[:80]
+    if "LOAD_CLICKED" in out:
+        return True, "已自动开启「开发者模式」并点「加载已解压的扩展程序」，文件夹路径正在自动填入…"
+    return False, ("没能在浏览器里自动定位按钮，请手动点扩展页右上角「开发者模式」→ 左上角「加载已解压的扩展程序」；"
+                   "路径已复制好，文件夹选择框会自动填入（或按 Ctrl+V 回车）")
+
+
 def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
-    """一键：打开扩展页 + 复制路径 + 后台自动填文件夹选择框。
+    """一键：打开扩展页 + 自动点开发者模式与加载已解压 + 复制路径 + 自动填文件夹框。
 
     set_clipboard 由 GUI 主线程传入（tkinter 剪贴板只能在主线程操作）。
-    on_status(msg) 用于把进度回传到界面，需线程安全。
+    所有浏览器/UI 操作放后台线程，不阻塞界面。
     """
     if not os.path.isdir(EXT_DIR):
         if on_status:
@@ -168,16 +265,22 @@ def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
             set_clipboard(EXT_DIR)
         except Exception:
             pass
-    try:
-        open_ext_page(browser_key, exe)
-    except Exception as e:
+
+    def worker():
+        try:
+            open_ext_page(browser_key, exe)
+        except Exception as e:
+            if on_status:
+                on_status("打开扩展页失败：%s" % str(e)[:100])
+            return
         if on_status:
-            on_status("打开扩展页失败：%s" % str(e)[:100])
-        return False
-    if on_status:
-        on_status("已打开扩展页并复制好扩展文件夹路径；在页面右上角开启「开发者模式」后，"
-                  "点「加载已解压的扩展程序」，文件夹选择框会自动填好路径。")
-    t = threading.Thread(target=watch_dialog, args=(EXT_DIR, 90, on_status),
-                         name="yb-ext-helper", daemon=True)
-    t.start()
+            on_status("已打开扩展页，正在自动开启「开发者模式」并点「加载已解压的扩展程序」…")
+        # 监听窗口提前启动，覆盖整个流程（5 分钟），防止用户操作慢导致超时
+        threading.Thread(target=watch_dialog, args=(EXT_DIR, 300, on_status),
+                         name="yb-ext-dialog", daemon=True).start()
+        ok, msg = auto_click_ext_page(browser_key, timeout=25)
+        if on_status:
+            on_status(msg)
+
+    threading.Thread(target=worker, name="yb-ext-install", daemon=True).start()
     return True
