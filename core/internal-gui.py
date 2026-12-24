@@ -854,13 +854,19 @@ class App:
             elapsed = max(0, int(now - p["step_started"]))
             if p.get("is_asr"):
                 eta = p.get("eta_total", 180)
+                dl = ""
+                if p.get("pct"):
+                    dl = "下载 %s%%" % p["pct"]
+                    if p.get("speed"):
+                        dl += " · %s" % p["speed"]
+                    dl += " · "
                 if elapsed > eta + 60:
-                    tail = "已用 %s · 仍在进行，即将完成" % self._fmt_dur(elapsed)
+                    tail = "已用 %s · %s仍在进行，即将完成" % (self._fmt_dur(elapsed), dl)
                 else:
                     remain = max(15, eta - elapsed)
                     end_clock = time.strftime("%H:%M:%S", time.localtime(time.time() + remain))
-                    tail = "已用 %s · 预计 %s 结束（约还需 %s）" % (
-                        self._fmt_dur(elapsed), end_clock, self._fmt_dur(remain))
+                    tail = "已用 %s · %s预计 %s 结束（约还需 %s）" % (
+                        self._fmt_dur(elapsed), dl, end_clock, self._fmt_dur(remain))
                 text = "%s#%s 方案 %d/%d：%s · %s" % (prefix, t["id"], idx, total, short, tail)
                 color = C["primary"]
             else:
@@ -1407,15 +1413,19 @@ class App:
                     self.q.put(("progress_note", tid, "transcribing"))
                 elif "首次使用语音识别" in s:
                     self.q.put(("progress_note", tid, "installing"))
-            elif "%" in s and "ETA" in s:
+            elif "%" in s and ("ETA" in s or "of " in s):
                 # yt-dlp 进度条不带任务号：仅在唯一一条音频任务运行时归属它
                 m2 = re.search(r"ETA\s+(\d+):(\d{2})", s)
                 sec = (int(m2.group(1)) * 60 + int(m2.group(2))) if m2 else None
                 if sec is None:
                     m3 = re.search(r"ETA\s+(\d+)s", s)
                     sec = int(m3.group(1)) if m3 else None
-                if sec is not None:
-                    self.q.put(("progress_eta", sec + 45))  # 加本地转写缓冲
+                mp = re.search(r"(\d+(?:\.\d+)?)%\s+of\s+", s)
+                ms = re.search(r"at\s+([0-9.]+\s*[KMG]?i?B/s)", s)
+                pct = mp.group(1) if mp else ""
+                speed = ms.group(1) if ms else ""
+                if pct or sec is not None:
+                    self.q.put(("progress_pct", pct, speed, (sec + 45) if sec is not None else None))
             status = self._status_from_log(s)
             if status:
                 self.q.put(("status", status))
@@ -1463,15 +1473,26 @@ class App:
                         elif note == "transcribing":
                             p["eta_total"] = 45
                             p["asr_ready"] = True
+                            p.pop("pct", None)
+                            p.pop("speed", None)
                         elif note == "installing":
                             p["eta_total"] = 300
                     self._render_progress(True)
-                elif item[0] == "progress_eta":
+                elif item[0] == "progress_pct":
+                    # 实时显示音频下载百分比 / 速度 / ETA（并发时仅归属唯一运行中的音频任务）
+                    pct, speed, eta = item[1], item[2], item[3]
                     asr_ids = [tid for tid, p in self.task_progress.items()
                                if p.get("is_asr") and any(t["id"] == tid and t["status"] == "running"
                                                           for t in self.tasks)]
                     if len(asr_ids) == 1:
-                        self.task_progress[asr_ids[0]]["eta_total"] = max(30, item[1])
+                        p = self.task_progress[asr_ids[0]]
+                        if pct:
+                            p["pct"] = pct
+                        if speed:
+                            p["speed"] = speed
+                        if eta is not None:
+                            p["eta_total"] = max(30, eta)
+                    self._render_progress(True)
                 elif item[0] == "task_done":
                     self.on_task_done(item[1], item[2], item[3], item[4])
                 elif item[0] == "ytdlp_done":
@@ -1539,8 +1560,10 @@ class App:
         label(bc, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
         label(bc, "在下方选择你平时已登录 YouTube 的浏览器（自动检测本机已装浏览器并标注登录状态），"
                   "加载一次包内「扩展」文件夹，扩展每 3 分钟把当前登录态自动送给本软件。不用另输账号密码、"
-                  "不用手动导出 cookies.txt；只装在你选的这一个浏览器里，不写系统、不装第二个浏览器，随时可在扩展页移除，"
-                  "只走本机 127.0.0.1，不上传外网。",
+                  "不用手动导出 cookies.txt；同一浏览器只装一次，重复点「一键安装扩展」会先检测并提醒，不会重复安装。"
+                  "重要：Chrome / Edge 规定「加载已解压」的扩展必须保持「开发者模式」开启才会运行，"
+                  "装完不能关（关掉会停用扩展，不会卸载）；扩展权限已最小化（只取 youtube.com / google.com，"
+                  "只走本机 127.0.0.1 + 配对码），随时可在扩展页移除。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
@@ -1638,21 +1661,34 @@ class App:
         st = bridge.status()
         ts = st.get("last_sync") or 0
         code = bridge.pair_code()
+        installed = ext_helper.installed_all()
         if ts:
             t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+            age_min = int((time.time() - ts) // 60)
             text = ("● 扩展已连接：%s 于 %s 同步了 %s 条 YouTube/Google 登录态（配对码 %s，"
                     "本机端口 %s）。登录态会自动更新，抓字幕时优先使用，无需再手动导 Cookie。" %
                     (st.get("browser") or "浏览器", t, st.get("count", 0), code,
                      getattr(self, "bridge_port", "")))
             fg = C["ok"]
+            if age_min >= 10:
+                text += ("\n  注意：已 %d 分钟没收到同步。若浏览器启动时点了「关闭开发者模式扩展」，"
+                         "扩展会被停用；请到扩展页重新打开「开发者模式」并点扩展图标「立即同步一次」。"
+                         % age_min)
+                fg = C["warn"]
         else:
             err = str(st.get("ext_error") or "").strip()
+            hit = next((v for v in installed.values() if v.get("installed")), None)
             if err:
                 text = ("● 扩展已安装，但还没同步成功：%s。\n"
                         "  请在已登录 YouTube 的浏览器点扩展图标 →「立即同步一次」；"
                         "若仍是「没找到正在运行的 YB Scribe 软件」，请重启软件后点扩展图标重试。"
                         "（本机端口 %s，配对码 %s）" % (err, getattr(self, "bridge_port", ""), code))
                 fg = C["bad"]
+            elif hit:
+                text = ("● 检测到浏览器里已装扩展，但尚未同步成功。请点扩展图标 →「立即同步一次」；"
+                        "若扩展被停用，说明「开发者模式」被关闭了，需在扩展页重新打开。"
+                        "（同一浏览器无需重复点「一键安装扩展」）")
+                fg = C["warn"]
             else:
                 text = ("● 等待扩展连接：本机同步服务已就绪（配对码 %s）；"
                         "按上方步骤在已登录 YouTube 的浏览器一键安装扩展即可。"
@@ -1709,6 +1745,39 @@ class App:
         exe = cdp.find_browser(browser_key)
         if not exe:
             messagebox.showwarning("没找到浏览器", "没检测到 %s，请先在已登录 YouTube 的浏览器手动打开扩展页。" % browser_key)
+            return
+
+        # 单安装守卫：同一浏览器只装一次，装过就提醒，绝不重复触发「加载已解压」
+        info = ext_helper.detect_installed(browser_key)
+        if info.get("installed"):
+            bname = self.ext_browser_map and next(
+                (k.split(" ·")[0] for k, v in self.ext_browser_map.items() if v == browser_key),
+                browser_key)
+            if not info.get("same_dir"):
+                msg = ("%s 已经装过「%s」，但加载的是另一个文件夹里的旧版本。\n\n"
+                       "同一浏览器只准装一份：请先到扩展页把旧扩展点「移除」，"
+                       "再回来点「一键安装扩展」。" % (bname, ext_helper.EXT_NAME))
+                messagebox.showinfo("已安装其它位置的扩展", msg, parent=self.root)
+                self.bridge_state_label.configure(text="● " + msg, fg=C["warn"])
+                self.on_open_extensions_page(browser_key)
+                return
+            if not info.get("dev_mode") or not info.get("enabled"):
+                msg = ("%s 已经装过「%s」，但目前是停用状态。\n\n"
+                       "Chrome / Edge 规定：「加载已解压」的扩展必须保持「开发者模式」打开才会运行，"
+                       "关闭开发者模式会把它停用（不会卸载）。\n"
+                       "请在扩展页重新打开「开发者模式」，无需重复安装。"
+                       % (bname, ext_helper.EXT_NAME))
+                messagebox.showinfo("扩展已安装但被停用", msg, parent=self.root)
+                self.bridge_state_label.configure(text="● " + msg, fg=C["warn"])
+                self.on_open_extensions_page(browser_key)
+                return
+            msg = ("%s 已经装过「%s」，同一浏览器不需要重复安装。\n\n"
+                   "若首页仍显示「扩展同步：未连接」，点浏览器右上角扩展图标 →「立即同步一次」；"
+                   "若刚更新过软件，请到扩展页卡片点一次「重新加载」让新代码生效。"
+                   % (bname, ext_helper.EXT_NAME))
+            messagebox.showinfo("已安装，无需重复安装", msg, parent=self.root)
+            self.bridge_state_label.configure(text="● " + msg, fg=C["ok"])
+            self.on_open_extensions_page(browser_key)
             return
 
         def set_clipboard(text):

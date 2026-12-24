@@ -20,6 +20,7 @@ user-data-dir 无效，企业策略要写注册表且需管理员），所以最
 - 「开发者模式」仅在明确读到 ToggleState=Off 时才打开，不会把已开启的关掉。
 """
 import ctypes
+import json
 import os
 import re
 import subprocess
@@ -181,6 +182,99 @@ PROC_NAMES = {
     "opera": "opera",
     "vivaldi": "vivaldi",
 }
+
+# 各浏览器用户数据目录（相对 %LOCALAPPDATA%）；仅只读检测，不写入
+USER_DATA_DIRS = {
+    "chrome": (r"Google\Chrome\User Data",),
+    "edge": (r"Microsoft\Edge\User Data",),
+    "qqbrowser": (r"Tencent\QQBrowser\User Data",),
+    "360chrome": (r"360Chrome\Chrome\User Data",),
+    "brave": (r"BraveSoftware\Brave-Browser\User Data",),
+    "opera": (r"Opera Software\Opera Stable",),
+    "vivaldi": (r"Vivaldi\User Data",),
+}
+EXT_NAME = "YB Scribe 登录态同步"
+
+
+def _norm_path(p):
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(str(p or ""))))
+    except Exception:
+        return ""
+
+
+def detect_installed(browser_key):
+    """只读浏览器配置，检测本扩展是否已安装、是否启用、开发者模式是否打开。
+
+    Chrome/Edge 把「加载已解压」的扩展登记在 Secure Preferences 的
+    extensions.settings（location=4），开发者模式在 extensions.ui.developer_mode。
+    绝不给浏览器写文件，也不改任何开关。
+    返回 dict：installed / enabled / dev_mode / unpacked / same_dir / profile / ext_id / path / checked
+    """
+    res = {"installed": False, "enabled": False, "dev_mode": False, "unpacked": False,
+           "same_dir": False, "profile": "", "ext_id": "", "path": "", "checked": False}
+    local = os.environ.get("LOCALAPPDATA", "")
+    for rel in USER_DATA_DIRS.get(browser_key, ()):
+        root = os.path.join(local, rel)
+        if not os.path.isdir(root):
+            continue
+        res["checked"] = True
+        try:
+            profiles = sorted(os.listdir(root))
+        except Exception:
+            continue
+        for prof in profiles:
+            pdir = os.path.join(root, prof)
+            if not os.path.isdir(pdir):
+                continue
+            pref = os.path.join(pdir, "Secure Preferences")
+            if not os.path.isfile(pref):
+                pref = os.path.join(pdir, "Preferences")
+            if not os.path.isfile(pref):
+                continue
+            try:
+                with open(pref, "r", encoding="utf-8", errors="ignore") as f:
+                    d = json.load(f)
+            except Exception:
+                continue
+            exts = d.get("extensions") or {}
+            if not isinstance(exts, dict):
+                continue
+            dev = bool((exts.get("ui") or {}).get("developer_mode"))
+            for eid, info in (exts.get("settings") or {}).items():
+                if not isinstance(info, dict):
+                    continue
+                path = str(info.get("path") or "")
+                man = info.get("manifest") or {}
+                name = str(man.get("name") if isinstance(man, dict) else "")
+                same = _norm_path(path) == _norm_path(EXT_DIR)
+                is_ours = same or EXT_NAME in name or "yb-scribe" in name.lower()
+                if not is_ours and path and os.path.isfile(os.path.join(path, "manifest.json")):
+                    # 绿色版换过解压目录时，Chrome 里仍记着旧路径；按 manifest 名称认出旧扩展
+                    try:
+                        with open(os.path.join(path, "manifest.json"), "r",
+                                  encoding="utf-8", errors="ignore") as mf:
+                            mn = str((json.load(mf) or {}).get("name") or "")
+                        is_ours = EXT_NAME in mn or "yb-scribe" in mn.lower()
+                    except Exception:
+                        pass
+                if not is_ours:
+                    continue
+                state = info.get("state")
+                enabled = (state is None or state == 1) and not info.get("disable_reasons")
+                res.update({
+                    "installed": True, "enabled": bool(enabled), "dev_mode": dev,
+                    "unpacked": int(info.get("location") or 0) == 4,
+                    "same_dir": same,
+                    "profile": prof, "ext_id": eid, "path": path,
+                })
+                return res
+    return res
+
+
+def installed_all():
+    """汇总所有浏览器里的扩展安装情况，供界面启动自检。"""
+    return {k: detect_installed(k) for k in EXT_PAGES}
 
 
 def _proc_ids(procname):
