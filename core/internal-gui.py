@@ -302,8 +302,13 @@ class App:
     def _tick_bridge(self):
         """每 6 秒刷新一次扩展同步状态，让界面及时反映「已连接」。"""
         self._refresh_bridge_label()
-        if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
-            self._refresh_bridge_card()
+        ts = (bridge.status().get("last_sync") or 0)
+        if getattr(self, "_last_bridge_sync_ts", None) != ts:
+            self._last_bridge_sync_ts = ts
+            self._paint_badge()
+            self._sync_mode_from_state()
+            if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
+                self._refresh_bridge_card()
         self.root.after(6000, self._tick_bridge)
 
     # ---------- 主框架 ----------
@@ -371,7 +376,7 @@ class App:
         tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
         tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 2 条并行，跑完自动补位，运行中也能继续追加。"
                             "推荐先在「Cookie 设置」加载一次包内扩展，直接复用日常浏览器已登录的 YouTube，免小窗重登；"
-                            "每条依次自动尝试「带 Cookie → 免 Cookie → 浏览器验证（兜底）→ 音频转写」，结果永久保存在包内「输出」。",
+                            "装好后输入链接即优先用扩展登录态直抓，依次自动尝试「扩展登录态 → 本地 Cookie → 免 Cookie → 音频转写 → 浏览器验证（最后兜底）」，结果永久保存在包内「输出」。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
         # 卡片 1：批量输入 + 操作
@@ -777,7 +782,7 @@ class App:
         if level == "ok":
             text, color = "● 出口自检：正常", C["ok"]
         elif level == "bot":
-            text, color = "● 出口被判机器人 · 已跳过直抓，优先浏览器验证", C["bad"]
+            text, color = "● 出口自检：匿名请求被判机器人 · 仍先试扩展登录态直抓", C["warn"]
         else:
             text, color = "● 出口自检：%s" % reason[:28], C["warn"]
         self.probe_label.configure(text=text, fg=color)
@@ -804,60 +809,61 @@ class App:
         else:
             prefix = "● 到「Cookie 设置」一键装一次扩展，即可复用日常浏览器已登录的 YouTube 登录态（不用另输密码）。"
         if meta and meta[3] == "cdp":
-            text = (prefix + " 方案 4 的受控窗口选的是 %s：前三路都失败时自动弹出，完成人机验证后取稿。"
+            text = (prefix + " 浏览器验证窗口选的是 %s：仅在扩展登录态、本地 Cookie、免 Cookie、音频转写都失败时最后兜底弹出，完成人机验证后取稿。"
                     % meta[0])
         elif meta:
-            text = (prefix + " 方案 4 的窗口选的是 %s：仅打开手动验证窗口，需自行验证并复制字幕。"
+            text = (prefix + " 浏览器验证窗口选的是 %s：仅作最后兜底的手动验证窗口，需自行验证并复制字幕。"
                     % meta[0])
         else:
-            text = (prefix + " 方案 4 的窗口选的是系统默认浏览器（%s）：仅打开手动验证窗口。"
+            text = (prefix + " 浏览器验证窗口选的是系统默认浏览器（%s）：仅作最后兜底的手动验证窗口。"
                     % (self.default_browser or "任意浏览器"))
         self.browser_hint.configure(text=text)
 
     # ---------- 队列调度（最多 2 条并行，补位式） ----------
     def _steps_for(self, task):
-        """按平台优先级自动降级，全程不弹黑窗口、不让用户选：
-        YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 浏览器窗口验证取稿 → 自动下载音频转写；
-        若启动自检已判定出口被判机器人，则跳过前两步直奔浏览器验证，省去必然失败的请求；
+        """按用户设定的优先级自动降级，全程不弹黑窗口、不让用户选：
+        YouTube：扩展登录态直抓 → 本地 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写
+                 → 浏览器窗口验证取稿（最后兜底）；
+        匿名出口自检只作状态提示，绝不跳过带登录态的直抓（扩展登录态可能通过而匿名请求被拦）；
         B站：免 Cookie 直取 → 有 Cookie 直抓 → 自动下载音频转写。
-        没配对应平台 Cookie 时跳过「有 Cookie」那一步，不浪费一次必然失败的请求。
-        方案 4 仅 YouTube 使用：前三路被风控拦下时，用真浏览器窗口让用户完成验证。
+        每个步骤返回 (标题, 引擎, 参数, 该步骤专用环境变量)，互不污染来源。
         """
         choice = self._browser_choice_key()
         if choice == "default" and self.default_browser in ("Chrome", "Edge"):
             choice = self.default_browser.lower()
         browser_args = ["--browser=%s" % choice, "--timeout=180"]
+        ext_ck = auto.ext_cookie_file()
+        local_ck = auto.cookie_file("youtube")
+        yt_asr_step = ("自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"],
+                       {"YB_SCRIBE_COOKIE_FILE": ext_ck or local_ck or ""})
         if task.get("browser_first"):
-            return [("方案：浏览器窗口验证取稿（直达）", auto.ENGINE_BROWSER, browser_args)]
+            return [("浏览器窗口验证取稿（直达）", auto.ENGINE_BROWSER, browser_args, {})]
         mode = self.retry_modes.pop(task["id"], None)
-        asr_step = ("方案 3：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"])
         if mode == "asr":
-            return [("方案 3：音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"])]
+            return [("音频转写（本地语音识别）", yt_asr_step[1], yt_asr_step[2], yt_asr_step[3])]
         if mode == "free":
-            return [("方案 1：免 Cookie 直取字幕（快）", auto.ENGINE_A2, None), asr_step]
+            return [("免 Cookie 直取字幕（快）", auto.ENGINE_A2, None, {}), yt_asr_step]
         if task["plat"] == "bilibili":
-            steps = [("方案 1：B站免登录字幕直取（快，不下载音频）", auto.ENGINE_B, None)]
-            if auto.cookie_file("bilibili"):
+            bili_ck = auto.cookie_file("bilibili")
+            steps = [("方案 1：B站免登录字幕直取（快，不下载音频）", auto.ENGINE_B, None, {})]
+            if bili_ck:
                 steps.append(("方案 2：带 B站 Cookie 直抓字幕（不下载音频）",
-                              auto.ENGINE_A, ["--no-asr"]))
-            steps.append(asr_step)
+                              auto.ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": bili_ck}))
+            steps.append(("方案 3：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"], {}))
             return steps
         steps = []
-        bot_blocked = (self.proxy_probe.get("level") == "bot")
-        if bot_blocked:
-            # 出口自检已判定被拦：带 Cookie / 免 Cookie 必然同门被拒，直接省掉这两步
-            self.push_log("\n[出口自检] 当前出口已被 YouTube 判为机器人，跳过直抓，直接走浏览器验证窗口。\n")
-        else:
-            if auto.cookie_file("youtube"):
-                steps.append(("方案 1：带 Cookie 直抓字幕（快，不下载音频）",
-                              auto.ENGINE_A, ["--no-asr"]))
-            steps.append(("方案 2：免 Cookie 直取字幕（快，不下载音频）", auto.ENGINE_A2, None))
-        if bot_blocked:
-            steps.append(("浏览器窗口验证取稿（出口自检已跳过直抓）", auto.ENGINE_BROWSER, browser_args))
-            steps.append(("自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"]))
-        else:
-            steps.append(("方案 3：浏览器窗口验证取稿", auto.ENGINE_BROWSER, browser_args))
-            steps.append(("方案 4：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"]))
+        if ext_ck:
+            steps.append(("方案 1：扩展登录态直抓字幕（优先，复用日常浏览器）",
+                          auto.ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": ext_ck}))
+        if local_ck and os.path.abspath(local_ck) != os.path.abspath(ext_ck or ""):
+            steps.append(("方案 %d：带本地 Cookie 直抓字幕" % (len(steps) + 1),
+                          auto.ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": local_ck}))
+        steps.append(("方案 %d：免 Cookie 直取字幕（快，不下载音频）" % (len(steps) + 1),
+                      auto.ENGINE_A2, None, {}))
+        steps.append(("方案 %d：%s" % (len(steps) + 1, yt_asr_step[0]),
+                      yt_asr_step[1], yt_asr_step[2], yt_asr_step[3]))
+        steps.append(("方案 %d：浏览器窗口验证取稿（最后兜底）" % (len(steps) + 1),
+                      auto.ENGINE_BROWSER, browser_args, {}))
         return steps
 
     @staticmethod
@@ -935,10 +941,10 @@ class App:
 
         need_yt = any(t["plat"] == "youtube" for t in self.tasks if t["status"] in ("waiting", "running"))
         level, detail = auto.cookie_expiry_info("youtube")
-        if need_yt and level in ("none", "expired"):
+        if need_yt and level in ("none", "expired") and not auto.ext_cookie_file():
             word = "还没配置" if level == "none" else "已过期（%s）" % detail
             self.push_log("\n[提示] YouTube Cookie %s：本轮 YouTube 链接先按「免 Cookie 直取 → 音频转写」自动跑；"
-                          "配好 Cookie 后 YouTube 会优先走带 Cookie 直抓。\n" % word)
+                          "装好扩展或配好 Cookie 后 YouTube 会优先走登录态直抓。\n" % word)
             if not self.guide_shown:
                 self.guide_shown = True
                 self.root.after(120, self._show_cookie_guide)
@@ -984,7 +990,9 @@ class App:
         def worker():
             stopped = False
             try:
-                for idx, (label_text, script, extra) in enumerate(steps):
+                for idx, step in enumerate(steps):
+                    label_text, script, extra = step[0], step[1], step[2]
+                    step_env = step[3] if len(step) > 3 else {}
                     short = label_text.split("：", 1)[0]
                     self.q.put(("progress", tid, idx + 1, total, label_text))
                     self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, total, label_text)))
@@ -993,8 +1001,14 @@ class App:
                     if is_browser_step and lock:
                         lock.acquire()
                     try:
+                        step_all_env = dict(env)
+                        for k, v in step_env.items():
+                            if v:
+                                step_all_env[k] = v
+                            else:
+                                step_all_env.pop(k, None)
                         ok_run, result = auto.try_engine(script, label_text, extra_args=extra,
-                                                         env=env, tag=str(tid))
+                                                         env=step_all_env, tag=str(tid))
                     finally:
                         if is_browser_step and lock:
                             lock.release()
@@ -1367,7 +1381,9 @@ class App:
 
     @staticmethod
     def _cookie_badge_style():
-        """红（未配置/已过期）/ 黄（即将过期）/ 绿（正常）。"""
+        """红（未配置/已过期）/ 黄（即将过期）/ 绿（正常）。扩展同步登录态也算已就绪且优先级最高。"""
+        if auto.ext_cookie_file():
+            return "ok", "● 扩展登录态已就绪（优先使用）", C["ok_bg"], C["ok"]
         level, _detail = auto.cookie_expiry_info("youtube")
         if level in ("none", "expired"):
             text = "● YouTube Cookie 未配置" if level == "none" else "● YouTube Cookie 已过期"
@@ -1383,9 +1399,12 @@ class App:
     def _sync_mode_from_state(self):
         if self.running or self.queue_running:
             return
+        ext_ck = auto.ext_cookie_file()
         ok, name, mtime = auto.cookie_info("youtube")
         level, detail = auto.cookie_expiry_info("youtube")
-        if not ok:
+        if ext_ck:
+            guide = "扩展登录态已同步，输入链接会优先用扩展直抓；可批量加入 YouTube / B站链接"
+        elif not ok:
             guide = "未配置 YouTube Cookie：队列含 YouTube 链接时会自动弹出配置引导"
         elif level == "expired":
             guide = "%s（%s，%s）· 点「Cookie 设置」更换" % (name, detail, mtime)
@@ -1393,7 +1412,7 @@ class App:
             guide = "%s（%s）· 建议点「Cookie 设置」测试或更换" % (name, detail)
         else:
             guide = "%s（%s）· 可批量加入 YouTube / B站链接" % (name, mtime)
-        self.set_mode("has_cookie" if ok else "no_cookie", guide)
+        self.set_mode("has_cookie" if (ok or ext_ck) else "no_cookie", guide)
 
     def _init_log_window(self):
         """详细日志放进独立窗口，主界面只留一行「当前进度」，不再被大黑框挤占。"""
@@ -1703,7 +1722,7 @@ class App:
         if ts:
             t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
             text = ("● 扩展已连接：%s 于 %s 同步了 %s 条 YouTube/Google 登录态（配对码 %s，"
-                    "本机端口 %s）。登录态会自动更新，无需再手动导 Cookie。" %
+                    "本机端口 %s）。登录态会自动更新，抓字幕时优先使用，无需再手动导 Cookie。" %
                     (st.get("browser") or "浏览器", t, st.get("count", 0), code,
                      getattr(self, "bridge_port", "")))
             fg = C["ok"]
@@ -1816,11 +1835,16 @@ class App:
 
     def refresh_cookie_page(self):
         self._refresh_bridge_card()
+        ext_ck = auto.ext_cookie_file()
         ok, name, mtime = auto.cookie_info("youtube")
         level, detail = auto.cookie_expiry_info("youtube")
         _lvl, badge_text, bg, fg = self._cookie_badge_style()
         self.cookie_page_badge.configure(text=badge_text, bg=bg, fg=fg)
-        if not ok:
+        if ext_ck:
+            extra = ("另有本地 Cookie：%s（%s）" % (name, mtime)) if ok else "还没有手动导入的本地 Cookie（不影响使用）"
+            self.cookie_page_info.configure(
+                text="扩展同步登录态已就绪，抓字幕时第一优先使用；%s。扩展失败会自动接着试本地 Cookie。" % extra)
+        elif not ok:
             self.cookie_page_info.configure(text="尚未找到有效 Cookie。请按上方方式 A 一键装扩展，或用下方备用方式导入。")
         elif level == "expired":
             self.cookie_page_info.configure(
@@ -1844,8 +1868,8 @@ class App:
             highlightbackground=on_border if enabled else C["border"])
 
     def on_test_cookie(self):
-        """真实请求验证 Cookie（本地时间戳不代表服务端仍认）。"""
-        p = auto.cookie_file("youtube")
+        """真实请求验证 Cookie（优先测扩展同步登录态，其次测本地 Cookie）。"""
+        p = auto.ext_cookie_file() or auto.cookie_file("youtube")
         if not p:
             self._set_cookie_status(self.cookie_test_status, False, "还没有可测试的 YouTube Cookie。")
             return

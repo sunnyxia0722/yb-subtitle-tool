@@ -130,6 +130,17 @@ def find_cookie(folder, platform="bilibili"):
                 "__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PSIDTS")
     else:
         keys = ("bilibili.com", "SESSDATA", "DedeUserID", "bili_jct")
+    # 总控可指定本步骤专用 Cookie（如「扩展登录态」优先于「本地 Cookie」），
+    # 校验格式与平台匹配后才采用，避免无效文件顶掉正常来源。
+    forced = os.environ.get("YB_SCRIBE_COOKIE_FILE", "").strip()
+    if forced and os.path.isfile(forced):
+        try:
+            with open(forced, "r", encoding="utf-8", errors="ignore") as fh:
+                fhead = fh.read(65536)
+        except Exception:
+            fhead = ""
+        if "Netscape HTTP Cookie File" in fhead and any(k.lower() in fhead.lower() for k in keys):
+            return forced
     files = [p for p in glob.glob(os.path.join(folder, "*"))
              if os.path.isfile(p) and "说明" not in os.path.basename(p)]
     files.sort(key=lambda p: 0 if "cookie" in os.path.basename(p).lower() else 1)
@@ -908,12 +919,13 @@ def main():
         # 抓取前先做"预检"，把 Cookie 状态醒目地亮出来，让用户一眼知道第一步完成没有
         ck = find_cookie(YT_COOKIE_DIR, "youtube")
         if ck:
+            src = "扩展同步登录态" if "运行环境" in ck else "本地 Cookie"
             bad = check_cookie(ck, "youtube")
             if bad:
-                print("[预检] Cookie：找到文件，但%s。" % bad)
-                print("       建议先去已登录的 YouTube 页面重新导出，原样放进「Cookie」覆盖，再重跑。")
+                print("[预检] Cookie（%s）：找到文件，但%s。" % (src, bad))
+                print("       建议确认扩展仍连接并重新同步，或重新导出放进「Cookie」覆盖，再重跑。")
             else:
-                print("[预检] Cookie：正常（YouTube 登录态已加载）")
+                print("[预检] Cookie（%s）：正常（YouTube 登录态已加载）" % src)
             common += ["--cookies", ck]
         else:
             print("[预检] Cookie：未配置「Cookie」。")

@@ -32,6 +32,9 @@ CORE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(BASE, "运行环境")
 PAIR_FILE = os.path.join(RUNTIME, "扩展配对码.txt")
 STATUS_FILE = os.path.join(RUNTIME, "扩展同步状态.json")
+# 扩展同步的登录态单独存，不覆盖「Cookie」文件夹里用户手动导入的文件；
+# 这样调度时能严格按「扩展登录态 → 本地 Cookie → 免 Cookie」的优先级执行。
+EXT_COOKIE_FILE = os.path.join(RUNTIME, "扩展同步_cookies.txt")
 EXT_DIR = os.path.join(BASE, "扩展")
 PORTS = range(38491, 38500)
 
@@ -158,14 +161,17 @@ class _Handler(BaseHTTPRequestHandler):
         if not ok:
             self._json({"ok": False, "error": msg}, 400)
             return
-        saved, msg = auto.install_cookie_text(text, "youtube")
-        if not saved:
-            self._json({"ok": False, "error": msg}, 400)
+        try:
+            os.makedirs(RUNTIME, exist_ok=True)
+            with open(EXT_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text.replace("\r\n", "\n").strip() + "\n")
+        except Exception as e:
+            self._json({"ok": False, "error": "保存扩展登录态失败：%s" % e}, 500)
             return
         browser = str(data.get("browser") or "浏览器")[:40]
         count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
         _write_status(last_sync=time.time(), browser=browser, count=count,
-                      cookie_file=os.path.basename(auto.cookie_file("youtube") or ""))
+                      cookie_file=os.path.basename(EXT_COOKIE_FILE))
         self._json({"ok": True, "msg": msg, "count": count})
 
 
@@ -209,7 +215,7 @@ def uninstall():
     方便以后想重新启用时无需重启软件。
     """
     stop()
-    for p in (PAIR_FILE, STATUS_FILE):
+    for p in (PAIR_FILE, STATUS_FILE, EXT_COOKIE_FILE):
         try:
             if os.path.isfile(p):
                 os.remove(p)
