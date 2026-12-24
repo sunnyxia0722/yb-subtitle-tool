@@ -92,26 +92,6 @@ def save_config(cfg):
         pass
 
 
-def detect_default_browser():
-    """读 Windows 默认浏览器名称，仅用于界面提示话术；失败返回空。"""
-    try:
-        import winreg
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.html\UserChoice")
-        prog, _ = winreg.QueryValueEx(key, "ProgId")
-        winreg.CloseKey(key)
-        p = str(prog).lower()
-        for token, name in (("chrome", "Chrome"), ("msedge", "Edge"), ("edge", "Edge"),
-                            ("firefox", "Firefox"), ("brave", "Brave"), ("opera", "Opera"),
-                            ("360", "360 浏览器"), ("qqbrowser", "QQ 浏览器")):
-            if token in p:
-                return name
-        return str(prog)
-    except Exception:
-        return ""
-
-
 def open_folder(path):
     try:
         os.makedirs(path, exist_ok=True)
@@ -252,8 +232,8 @@ class App:
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
-        self.window_browsers = cdp.detect_window_browsers()  # 验证窗口可选的全部浏览器
         # 方式 A 扩展可选浏览器：Chromium 系全支持，已登录 YouTube 的排最前并默认选中
+        self.window_browsers = cdp.detect_window_browsers()
         ext_items = [x for x in self.window_browsers if x[3] == "cdp"]
         ext_items.sort(key=lambda x: (0 if x[4] else 1, x[0]))
         self.ext_browser_map = {}
@@ -263,9 +243,6 @@ class App:
             ext_choices.append(disp)
             self.ext_browser_map[disp] = key
         self.ext_browser_var = tk.StringVar(value=ext_choices[0] if ext_choices else "")
-        self.default_browser = detect_default_browser()  # 系统默认浏览器（用于话术）
-        self.browser_choice_var = tk.StringVar(value=load_config().get("browser_choice", "default"))
-        self.browser_step_lock = threading.Lock()  # 方案 4 共用 profile，串行打开
         self.mode = "idle"
         self.current_page = "抓字幕"
         self.last_result = None
@@ -376,7 +353,7 @@ class App:
         tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
         tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 2 条并行，跑完自动补位，运行中也能继续追加。"
                             "推荐先在「Cookie 设置」加载一次包内扩展，直接复用日常浏览器已登录的 YouTube，免小窗重登；"
-                            "装好后输入链接即优先用扩展登录态直抓，依次自动尝试「扩展登录态 → 本地 Cookie → 免 Cookie → 音频转写 → 浏览器验证（最后兜底）」，结果永久保存在包内「输出」。",
+                            "装好后输入链接即优先用扩展登录态直抓，依次自动尝试「扩展登录态 → 本地 Cookie → 免 Cookie → 音频转写」，全程不弹浏览器小窗口，结果永久保存在包内「输出」。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
         # 卡片 1：批量输入 + 操作
@@ -412,36 +389,10 @@ class App:
                                     bg=C["card"], fg=C["muted"], anchor="e")
         self.probe_label.pack(side="right")
 
-        # 验证窗口浏览器：列出本机所有已装浏览器，优先推荐可自动取稿且已登录 YouTube 的
-        brow = tk.Frame(inner, bg=C["card"])
-        brow.pack(fill="x", pady=(8, 0))
-        label(brow, "验证窗口浏览器", 9, True).pack(side="left")
-        cdp_items = [x for x in self.window_browsers if x[3] == "cdp"]
-        manual_items = [x for x in self.window_browsers if x[3] != "cdp"]
-        cdp_items.sort(key=lambda x: (0 if x[4] else 1, 0 if x[1] in ("chrome", "edge") else 1))
-        brow_choices = []
-        for name, key, exe, mode, login_hint in cdp_items:
-            tag = "（%s · 自动取稿）" % login_hint if login_hint else "（自动取稿）"
-            brow_choices.append((name + tag, key))
-        for name, key, exe, mode, login_hint in manual_items:
-            brow_choices.append((name + "（仅手动验证）", key))
-        brow_choices.append(("默认浏览器（任意，仅手动验证）", "default"))
-        self.browser_choice_map = dict(brow_choices)
-        self.browser_choice_labels = dict((k, lab) for lab, k in brow_choices)
-        saved_choice = load_config().get("browser_choice", "default")
-        if saved_choice not in self.browser_choice_labels:
-            saved_choice = brow_choices[0][1] if brow_choices else "default"
-        self.browser_choice_var.set(self.browser_choice_labels[saved_choice])
-        om = tk.OptionMenu(brow, self.browser_choice_var, *[lab for lab, _ in brow_choices],
-                           command=lambda _v: self._on_browser_choice())
-        om.configure(font=(FONT, 9), bg=C["card"], relief="flat", highlightthickness=0)
-        om["menu"].configure(font=(FONT, 9))
-        om.pack(side="left", padx=(8, 0))
-        btn(brow, "直接用浏览器验证", self.on_browser_verify_now,
-            primary=False, small=True).pack(side="left", padx=(8, 0))
+        # 扩展同步状态提示（不再提供任何浏览器验证小窗口）
         self.browser_hint = label(inner, "", 9, color=C["muted"])
         self.browser_hint.pack(anchor="w", pady=(4, 0))
-        self._sync_browser_hint()
+        self._sync_ext_hint()
 
         self.action_row = tk.Frame(inner, bg=C["card"])
         self.action_row.pack(fill="x", pady=(12, 0))
@@ -787,57 +738,31 @@ class App:
             text, color = "● 出口自检：%s" % reason[:28], C["warn"]
         self.probe_label.configure(text=text, fg=color)
 
-    # ---------- 验证窗口浏览器选择 ----------
-    def _browser_choice_key(self):
-        return getattr(self, "browser_choice_map", {}).get(self.browser_choice_var.get(), "default")
-
-    def _on_browser_choice(self):
-        cfg = load_config()
-        cfg["browser_choice"] = self._browser_choice_key()
-        save_config(cfg)
-        self._sync_browser_hint()
-
-    def _sync_browser_hint(self):
-        """登录态统一走方式 A 扩展同步；浏览器小窗口只作方案 4 的验证取稿执行器。"""
+    # ---------- 扩展同步提示 ----------
+    def _sync_ext_hint(self):
+        """登录态统一走方式 A 扩展同步；不再提供任何浏览器验证小窗口。"""
         if not hasattr(self, "browser_hint"):
             return
-        choice = self._browser_choice_key()
-        meta = next((x for x in self.window_browsers if x[1] == choice), None)
         st = bridge.status()
-        if st.get("last_sync"):
-            prefix = "● 已通过扩展复用你日常 %s 的登录态，不必另登账号。" % (st.get("browser") or "浏览器")
+        if st.get("last_sync") and auto.ext_cookie_file():
+            text = "● 已通过扩展复用你日常 %s 的登录态，输入链接将第一优先用扩展直抓。" % (
+                st.get("browser") or "浏览器")
         else:
-            prefix = "● 到「Cookie 设置」一键装一次扩展，即可复用日常浏览器已登录的 YouTube 登录态（不用另输密码）。"
-        if meta and meta[3] == "cdp":
-            text = (prefix + " 浏览器验证窗口选的是 %s：仅在扩展登录态、本地 Cookie、免 Cookie、音频转写都失败时最后兜底弹出，完成人机验证后取稿。"
-                    % meta[0])
-        elif meta:
-            text = (prefix + " 浏览器验证窗口选的是 %s：仅作最后兜底的手动验证窗口，需自行验证并复制字幕。"
-                    % meta[0])
-        else:
-            text = (prefix + " 浏览器验证窗口选的是系统默认浏览器（%s）：仅作最后兜底的手动验证窗口。"
-                    % (self.default_browser or "任意浏览器"))
+            text = "● 到「Cookie 设置」一键装一次扩展，即可复用日常浏览器已登录的 YouTube 登录态（不用另输密码）。"
         self.browser_hint.configure(text=text)
 
     # ---------- 队列调度（最多 2 条并行，补位式） ----------
     def _steps_for(self, task):
-        """按用户设定的优先级自动降级，全程不弹黑窗口、不让用户选：
-        YouTube：扩展登录态直抓 → 本地 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写
-                 → 浏览器窗口验证取稿（最后兜底）；
+        """按用户设定的优先级自动降级，全程不弹黑窗口、不弹浏览器小窗口、不让用户选：
+        YouTube：扩展登录态直抓 → 本地 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写；
         匿名出口自检只作状态提示，绝不跳过带登录态的直抓（扩展登录态可能通过而匿名请求被拦）；
         B站：免 Cookie 直取 → 有 Cookie 直抓 → 自动下载音频转写。
         每个步骤返回 (标题, 引擎, 参数, 该步骤专用环境变量)，互不污染来源。
         """
-        choice = self._browser_choice_key()
-        if choice == "default" and self.default_browser in ("Chrome", "Edge"):
-            choice = self.default_browser.lower()
-        browser_args = ["--browser=%s" % choice, "--timeout=180"]
         ext_ck = auto.ext_cookie_file()
         local_ck = auto.cookie_file("youtube")
         yt_asr_step = ("自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"],
                        {"YB_SCRIBE_COOKIE_FILE": ext_ck or local_ck or ""})
-        if task.get("browser_first"):
-            return [("浏览器窗口验证取稿（直达）", auto.ENGINE_BROWSER, browser_args, {})]
         mode = self.retry_modes.pop(task["id"], None)
         if mode == "asr":
             return [("音频转写（本地语音识别）", yt_asr_step[1], yt_asr_step[2], yt_asr_step[3])]
@@ -862,8 +787,6 @@ class App:
                       auto.ENGINE_A2, None, {}))
         steps.append(("方案 %d：%s" % (len(steps) + 1, yt_asr_step[0]),
                       yt_asr_step[1], yt_asr_step[2], yt_asr_step[3]))
-        steps.append(("方案 %d：浏览器窗口验证取稿（最后兜底）" % (len(steps) + 1),
-                      auto.ENGINE_BROWSER, browser_args, {}))
         return steps
 
     @staticmethod
@@ -906,10 +829,6 @@ class App:
                     tail = "已用 %s · 预计 %s 结束（约还需 %s）" % (
                         self._fmt_dur(elapsed), end_clock, self._fmt_dur(remain))
                 text = "%s#%s 方案 %d/%d：%s · %s" % (prefix, t["id"], idx, total, short, tail)
-                color = C["primary"]
-            elif "浏览器窗口" in short:
-                text = ("%s#%s 方案 %d/%d：%s · 已用 %s · 请在弹出的窗口完成登录/验证（完成后自动继续）"
-                        % (prefix, t["id"], idx, total, short, self._fmt_dur(elapsed)))
                 color = C["primary"]
             else:
                 text = "%s#%s 方案 %d/%d：%s … 已用 %s" % (
@@ -976,7 +895,6 @@ class App:
         env = dict(os.environ)
         env["YB_SCRIBE_NO_OPEN"] = "1"   # 禁止引擎自动弹输出文件夹，改由本页结果栏打开
         env["YB_SCRIBE_JOB_ID"] = job    # 引擎写入私有输出/临时区，完成后由总控搬到「输出」
-        env["YB_SCRIBE_BROWSER_CHOICE"] = self._browser_choice_key()
         link_file = auto.job_link_of(job)
         if link_file:
             os.makedirs(os.path.dirname(link_file), exist_ok=True)
@@ -996,22 +914,14 @@ class App:
                     short = label_text.split("：", 1)[0]
                     self.q.put(("progress", tid, idx + 1, total, label_text))
                     self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, total, label_text)))
-                    is_browser_step = (script == auto.ENGINE_BROWSER)
-                    lock = getattr(self, "browser_step_lock", None)
-                    if is_browser_step and lock:
-                        lock.acquire()
-                    try:
-                        step_all_env = dict(env)
-                        for k, v in step_env.items():
-                            if v:
-                                step_all_env[k] = v
-                            else:
-                                step_all_env.pop(k, None)
-                        ok_run, result = auto.try_engine(script, label_text, extra_args=extra,
-                                                         env=step_all_env, tag=str(tid))
-                    finally:
-                        if is_browser_step and lock:
-                            lock.release()
+                    step_all_env = dict(env)
+                    for k, v in step_env.items():
+                        if v:
+                            step_all_env[k] = v
+                        else:
+                            step_all_env.pop(k, None)
+                    ok_run, result = auto.try_engine(script, label_text, extra_args=extra,
+                                                     env=step_all_env, tag=str(tid))
                     tried.append("%s %s" % (short, "成功" if ok_run else "未出稿"))
                     self.task_attempts[tid] = list(tried)
                     if ok_run:
@@ -1052,16 +962,10 @@ class App:
                               (tid, result, " → ".join(tried) if tried else "方案 1"))
             else:
                 task["status"] = "failed"
-                if "[浏览器手动窗口]" in out:
-                    tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
-                    task["error"] = (tried_txt + "已按你的选择打开默认浏览器手动验证窗口，请自行完成登录/验证"
-                                     "并复制字幕；想自动取稿并自动关窗，可把「验证窗口浏览器」切换为标「自动取稿」的浏览器。")
-                    self.push_log("\n[手动窗口] 第 %s 条：%s\n" % (tid, task["error"]))
-                else:
-                    hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
-                    tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
-                    task["error"] = tried_txt + (hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理")
-                    self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
+                hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
+                tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
+                task["error"] = tried_txt + (hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理")
+                self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
 
         self.running = any(t["status"] == "running" for t in self.tasks)
         self.queue_running = self.running or any(t["status"] == "waiting" for t in self.tasks)
@@ -1223,27 +1127,6 @@ class App:
         self.finish_reported = False
         self.push_log("\n[已继续] 队列恢复运行。\n")
         self.set_mode(self.mode)
-        self._schedule_queue()
-
-    def on_browser_verify_now(self):
-        """一键直达浏览器验证窗口：瞬间弹窗，不等前三路跑完。"""
-        if self.running or self.queue_running or self.paused:
-            messagebox.showinfo("队列运行中", "请先点「暂停」或「停止」，再使用「直接用浏览器验证」。")
-            return
-        pending = self.link_input.get("1.0", "end").strip()
-        if pending:
-            self.add_links_from_text(self.link_input.get("1.0", "end"))
-        target = next((t for t in self.tasks if t["status"] == "waiting"
-                       and t["plat"] == "youtube"), None)
-        if not target:
-            target = next((t for t in self.tasks if t["status"] == "waiting"), None)
-        if not target:
-            messagebox.showwarning("队列为空", "请先在上方粘贴一个 YouTube 链接，再点「直接用浏览器验证」。")
-            return
-        target["browser_first"] = True
-        self.finish_reported = False
-        self.push_log("\n[浏览器验证] 跳过前三路，直接打开验证窗口处理第 %s 条：%s\n" %
-                      (target["id"], target["url"]))
         self._schedule_queue()
 
     def on_stop(self):

@@ -32,7 +32,6 @@ CORE = os.path.dirname(os.path.abspath(__file__))
 ENGINE_A = os.path.join(CORE, "internal-grab.py")
 ENGINE_A2 = os.path.join(CORE, "internal-innertube.py")
 ENGINE_B = os.path.join(CORE, "internal-bili.py")   # B站字幕 API 直取（免 Cookie / 不下载音频）
-ENGINE_BROWSER = os.path.join(CORE, "internal-browser.py")  # 第4兜底：浏览器会话取稿
 
 _OUT_ENC = "utf-8"      # 引擎输出与子进程 PYTHONIOENCODING 统一 UTF-8，杜绝中文乱码
 _DECODERS = {}          # tag -> UTF-8 增量解码器，避免 4096 字节块把中文劈成两半
