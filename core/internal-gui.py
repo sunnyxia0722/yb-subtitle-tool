@@ -24,7 +24,7 @@ OUT_DIR = os.path.join(BASE, "输出")
 COOKIE_DIR = os.path.join(BASE, "Cookie")
 CONFIG_FILE = os.path.join(BASE, "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
-MAX_PARALLEL = 3          # 队列内最多同时并行处理的任务数
+MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
 
 # 加载总控模块（文件名带连字符，须用 importlib）
 import importlib.util
@@ -306,7 +306,7 @@ class App:
         head = tk.Frame(p, bg=C["bg"])
         head.pack(fill="x")
         tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 3 条并行，跑完自动补位，运行中也能继续追加。"
+        tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 2 条并行，跑完自动补位，运行中也能继续追加。"
                             "每条依次自动尝试「带 Cookie → 免 Cookie → 音频转写」，结果永久保存在包内「输出」。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
@@ -649,7 +649,7 @@ class App:
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
-    # ---------- 队列调度（最多 3 条并行，补位式） ----------
+    # ---------- 队列调度（最多 2 条并行，补位式） ----------
     def _steps_for(self, task):
         """按平台优先级自动降级，全程不弹黑窗口、不让用户选：
         YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写；

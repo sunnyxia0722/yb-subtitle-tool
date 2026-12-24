@@ -33,7 +33,7 @@ ENGINE_B = os.path.join(CORE, "internal-bili.py")   # B站字幕 API 直取（�
 
 _OUT_ENC = "utf-8"      # 引擎输出与子进程 PYTHONIOENCODING 统一 UTF-8，杜绝中文乱码
 _DECODERS = {}          # tag -> UTF-8 增量解码器，避免 4096 字节块把中文劈成两半
-_active_procs = {}     # job_id -> Popen，支持最多 3 条并发时各自独立终止
+_active_procs = {}     # job_id -> Popen，支持最多 2 条并发时各自独立终止
 _stop_flags = {}       # job_id -> bool
 _last_outputs = {}     # job_id -> 最后一次引擎输出，供并发诊断各自归因
 _stop_requested = False
@@ -147,7 +147,7 @@ def job_dir_of(job_id):
 
 
 def job_link_of(job_id):
-    """并发任务私有链接文件：3 条并行时每条引擎只读自己的链接，绝不串台。"""
+    """并发任务私有链接文件：多条并行时每条引擎只读自己的链接，绝不串台。"""
     return os.path.join(BASE, "运行环境", "_tmp", "jobs", job_id + "_link.txt") if job_id else None
 
 
