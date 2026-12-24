@@ -526,7 +526,9 @@ def diagnose_audio(out, platform):
                    "仍不行就走手动方式。")
     # ---- 可恢复故障：值得重试 ----
     if "sign in to confirm" in low or "not a bot" in low:
-        return tip("被判定为机器人。可先在「Cookie」文件夹放登录 Cookie，或换个住宅/家宽节点，再重试。")
+        return tip("YouTube 判定当前代理出口 IP 是机器人：音频下载前也要先向 YouTube 获取播放地址，"
+                   "这一步和抓字幕一样被拦下，所以音频保底这次没能启动（Cookie 合法也可能被拦）。"
+                   "换个代理节点（尽量选住宅/家宽 IP）或换网络后重试即可，不必重导 Cookie。")
     if "cookies are no longer valid" in low or ("cookies" in low and "rotated" in low):
         return tip("登录 Cookie 已失效（浏览器刷新过）。去已登录页面重新导出，原样放进「Cookie」覆盖，再重试。")
     if "unable to download" in low or "connection" in low or "timed out" in low or "ssl" in low:
@@ -931,7 +933,8 @@ def main():
             print("[预检] Cookie：未配置「Cookie」。")
             print("       B站字幕大多需要登录，建议先按使用说明配 Cookie，否则大概率抓不到。")
 
-    print("\n【抓字幕】...")
+    if not asr_only:
+        print("\n【抓字幕】...")
     last_out = ""
     if asr_only:
         # 方案3：用户直接选了音频通道，跳过字幕抓取，last_out 留空即可（后面强制走音频）。
@@ -991,7 +994,10 @@ def main():
             reason, no_subs = diagnose(last_out, platform)
         # 只有"确实无字幕轨"才降级到语音识别；其他原因（限流/会员/网络/验证）降级也没用
         if no_subs:
-            print("\n这个视频没有现成字幕，改用本地语音识别从音频转文字 ...")
+            if asr_only:
+                print("\n按自动降级顺序，直接下载音频并本地转写 ...")
+            else:
+                print("\n这个视频没有现成字幕，改用本地语音识别从音频转文字 ...")
             audio, audio_out = download_audio(url, common, stem)
             if audio:
                 audio_saved = audio

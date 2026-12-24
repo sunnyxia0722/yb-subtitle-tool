@@ -207,6 +207,10 @@ class App:
         self.stop_all = False         # 用户点「停止」：中止全部并行任务并清空等待项
         self.finish_reported = False  # 本轮队列完成提示只打一次
         self.task_attempts = {}       # 每条任务依次尝试过的方案与结果，用于失败时明示「已换过方法」
+        self.task_progress = {}       # task_id -> 当前方案/开始时间/预估耗时，用于主界面一行动态进度
+        self._last_progress_text = ""
+        self._last_progress_tick = 0.0
+        self.status_label = None
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
@@ -410,9 +414,10 @@ class App:
                  bg=C["card"], fg=C["text"]).pack(side="left")
         btn(lhead, "详细日志", self._toggle_log_window, primary=False, small=True).pack(side="right")
         self.status_var = tk.StringVar(value="就绪：一行一个链接，点「开始队列」批量出稿")
-        tk.Label(linner, textvariable=self.status_var, font=(FONT, 9),
-                 bg=C["card"], fg=C["muted"], anchor="w", justify="left",
-                 wraplength=780).pack(anchor="w", pady=(8, 0))
+        self.status_label = tk.Label(linner, textvariable=self.status_var, font=(FONT, 9),
+                                     bg=C["card"], fg=C["muted"], anchor="w", justify="left",
+                                     wraplength=780)
+        self.status_label.pack(anchor="w", pady=(8, 0))
         self._init_log_window()
         self.push_log("欢迎使用 YB Scribe。一行一个链接，点「开始队列」批量出稿；运行中也可继续添加链接。\n")
 
@@ -672,13 +677,60 @@ class App:
         steps.append(asr_step)
         return steps
 
-    def _update_progress_status(self):
-        """主界面只显示一行：当前并行几条、分别是哪几条。"""
+    @staticmethod
+    def _fmt_dur(sec):
+        sec = max(0, int(sec))
+        return "%d 秒" % sec if sec < 60 else "%d分%02d秒" % (sec // 60, sec % 60)
+
+    def _render_progress(self, force=False):
+        """主界面「当前进度」只显示一行：当前方案 + 用时；方案 3 另给预计结束时间。"""
         running = [t for t in self.tasks if t["status"] == "running"]
         if not running:
             return
-        ids = "、".join("#%s" % t["id"] for t in running)
-        self.set_mode("has_cookie", "并行处理 %d/%d 条：%s" % (len(running), MAX_PARALLEL, ids))
+        now = time.monotonic()
+        if not force and now - self._last_progress_tick < 0.25:
+            return
+        self._last_progress_tick = now
+
+        # 多条并行时优先展示最慢的音频转写那条，其余情况展示第一条
+        def _rank(t):
+            p = self.task_progress.get(t["id"], {})
+            return (1 if p.get("is_asr") else 0, -int(t["id"]))
+
+        t = max(running, key=_rank)
+        p = self.task_progress.get(t["id"])
+        prefix = "并行 %d/%d · " % (len(running), MAX_PARALLEL) if len(running) > 1 else ""
+        if not p:
+            text = "%s#%s 正在准备方案…" % (prefix, t["id"])
+            color = C["primary"]
+        else:
+            idx, total, label = p["step"], p["total"], p["label"]
+            short = label.split("：", 1)[-1] if "：" in label else label
+            elapsed = max(0, int(now - p["step_started"]))
+            if p.get("is_asr"):
+                eta = p.get("eta_total", 180)
+                if elapsed > eta + 60:
+                    tail = "已用 %s · 仍在进行，即将完成" % self._fmt_dur(elapsed)
+                else:
+                    remain = max(15, eta - elapsed)
+                    end_clock = time.strftime("%H:%M:%S", time.localtime(time.time() + remain))
+                    tail = "已用 %s · 预计 %s 结束（约还需 %s）" % (
+                        self._fmt_dur(elapsed), end_clock, self._fmt_dur(remain))
+                text = "%s#%s 方案 %d/%d：%s · %s" % (prefix, t["id"], idx, total, short, tail)
+                color = C["primary"]
+            else:
+                text = "%s#%s 方案 %d/%d：%s … 已用 %s" % (
+                    prefix, t["id"], idx, total, short, self._fmt_dur(elapsed))
+                color = C["text"]
+        if text != self._last_progress_text or force:
+            self._last_progress_text = text
+            self.status_var.set(text)
+            if self.status_label is not None:
+                self.status_label.configure(fg=color)
+
+    def _update_progress_status(self):
+        """调度后立刻刷新一行进度，不等后台线程第一条消息。"""
+        self._render_progress(True)
 
     def _schedule_queue(self):
         """主线程调用：补位式调度，最多同时 MAX_PARALLEL 条并行；有空位就立刻补下一条 waiting。"""
@@ -745,6 +797,7 @@ class App:
             try:
                 for idx, (label_text, script, extra) in enumerate(steps):
                     short = label_text.split("：", 1)[0]
+                    self.q.put(("progress", tid, idx + 1, total, label_text))
                     self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, total, label_text)))
                     ok_run, result = auto.try_engine(script, label_text, extra_args=extra,
                                                      env=env, tag=str(tid))
@@ -774,6 +827,7 @@ class App:
         out = auto.last_output(job)      # 先取本任务输出，再清理，保证诊断归因不错乱
         auto.clear_job(job)
         tried = self.task_attempts.pop(tid, [])
+        self.task_progress.pop(tid, None)
         task = next((t for t in self.tasks if t["id"] == tid), None)
         if task:
             if stopped:
@@ -1162,6 +1216,25 @@ class App:
             s = "\n".join(ln.rstrip("\r").split("\r")[-1] for ln in s.split("\n"))
         if s:
             self.q.put(("log", s))
+            # 从带 [任务#N] 的日志里抓关键节点，动态修正方案 3 的预计结束时间
+            m = re.search(r"\[任务#(\d+)\]", s)
+            if m:
+                tid = m.group(1)
+                if ">>> 正在下载音频" in s:
+                    self.q.put(("progress_note", tid, "downloading"))
+                elif "音频已下载到临时区" in s:
+                    self.q.put(("progress_note", tid, "transcribing"))
+                elif "首次使用语音识别" in s:
+                    self.q.put(("progress_note", tid, "installing"))
+            elif "%" in s and "ETA" in s:
+                # yt-dlp 进度条不带任务号：仅在唯一一条音频任务运行时归属它
+                m2 = re.search(r"ETA\s+(\d+):(\d{2})", s)
+                sec = (int(m2.group(1)) * 60 + int(m2.group(2))) if m2 else None
+                if sec is None:
+                    m3 = re.search(r"ETA\s+(\d+)s", s)
+                    sec = int(m3.group(1)) if m3 else None
+                if sec is not None:
+                    self.q.put(("progress_eta", sec + 45))  # 加本地转写缓冲
             status = self._status_from_log(s)
             if status:
                 self.q.put(("status", status))
@@ -1174,7 +1247,41 @@ class App:
                 if item[0] == "log":
                     self._append_log(item[1])
                 elif item[0] == "status":
-                    self.status_var.set(item[1])
+                    # 运行中由 _render_progress 统一维护一行进度，避免被零碎日志刷掉
+                    if not any(t["status"] == "running" for t in self.tasks):
+                        self.status_var.set(item[1])
+                        self._last_progress_text = ""
+                        if self.status_label is not None:
+                            self.status_label.configure(fg=C["muted"])
+                elif item[0] == "progress":
+                    tid, idx, total, label = item[1], item[2], item[3], item[4]
+                    old = self.task_progress.get(tid, {})
+                    self.task_progress[tid] = {
+                        "step": idx, "total": total, "label": label,
+                        "step_started": time.monotonic(),
+                        "is_asr": ("音频" in label and "转写" in label),
+                        "asr_ready": old.get("asr_ready", False),
+                        "eta_total": old.get("eta_total", 180),
+                    }
+                    self._render_progress(True)
+                elif item[0] == "progress_note":
+                    tid, note = item[1], item[2]
+                    p = self.task_progress.get(tid)
+                    if p:
+                        if note == "downloading":
+                            p["eta_total"] = 150 if p.get("asr_ready") else 240
+                        elif note == "transcribing":
+                            p["eta_total"] = 45
+                            p["asr_ready"] = True
+                        elif note == "installing":
+                            p["eta_total"] = 300
+                    self._render_progress(True)
+                elif item[0] == "progress_eta":
+                    asr_ids = [tid for tid, p in self.task_progress.items()
+                               if p.get("is_asr") and any(t["id"] == tid and t["status"] == "running"
+                                                          for t in self.tasks)]
+                    if len(asr_ids) == 1:
+                        self.task_progress[asr_ids[0]]["eta_total"] = max(30, item[1])
                 elif item[0] == "task_done":
                     self.on_task_done(item[1], item[2], item[3], item[4])
                 elif item[0] == "ytdlp_done":
@@ -1209,6 +1316,7 @@ class App:
                     self._sync_cdp_buttons()
         except queue.Empty:
             pass
+        self._render_progress()   # 每秒刷新已用时间与预计结束时间
         self.root.after(80, self._poll)
 
     def _append_log(self, s):
