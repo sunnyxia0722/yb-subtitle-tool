@@ -139,18 +139,22 @@ def open_ext_page(browser_key, exe):
 
 
 def reveal_extension_dir():
-    """在资源管理器里定位并选中「扩展」文件夹。"""
+    """在资源管理器里定位并选中「扩展」文件夹。
+
+    注意：/select, 与路径必须合并在同一个参数里（逗号后不加空格），
+    否则 explorer 解析失败，甚至会把路径交给默认浏览器打开成一堆本地目录标签页。
+    """
     if not os.path.isdir(EXT_DIR):
         return False
     try:
-        subprocess.Popen(["explorer", "/select,", EXT_DIR])
+        subprocess.Popen(["explorer", "/select," + EXT_DIR])
         return True
     except Exception:
         return False
 
 
 def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
-    """一键：打开扩展页 + 定位文件夹 + 复制路径 + 后台自动填文件夹选择框。
+    """一键：打开扩展页 + 复制路径 + 后台自动填文件夹选择框。
 
     set_clipboard 由 GUI 主线程传入（tkinter 剪贴板只能在主线程操作）。
     on_status(msg) 用于把进度回传到界面，需线程安全。
@@ -170,9 +174,8 @@ def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
         if on_status:
             on_status("打开扩展页失败：%s" % str(e)[:100])
         return False
-    reveal_extension_dir()
     if on_status:
-        on_status("已打开扩展页并定位到「扩展」文件夹；在页面右上角开启「开发者模式」后，"
+        on_status("已打开扩展页并复制好扩展文件夹路径；在页面右上角开启「开发者模式」后，"
                   "点「加载已解压的扩展程序」，文件夹选择框会自动填好路径。")
     t = threading.Thread(target=watch_dialog, args=(EXT_DIR, 90, on_status),
                          name="yb-ext-helper", daemon=True)
