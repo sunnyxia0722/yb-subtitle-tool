@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "YB Scribe 登录态同步",
+  "version": "1.0.0",
+  "description": "只把当前浏览器已登录的 YouTube / Google 登录态，自动同步到本机 YB Scribe 字幕工具（仅 127.0.0.1）。",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://*.youtube.com/*",
+    "https://*.google.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "YB Scribe 登录态同步",
+    "default_popup": "popup.html"
+  }
+}

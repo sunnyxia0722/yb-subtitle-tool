@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>YB Scribe 登录态同步</title>
+<style>
+  body { width: 300px; margin: 0; padding: 16px; font: 13px/1.6 "Microsoft YaHei", sans-serif; color: #1E293B; background: #F8FAFC; }
+  h3 { margin: 0 0 8px; font-size: 15px; }
+  .card { background: #FFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 12px; }
+  .state { font-weight: bold; margin-bottom: 8px; }
+  .ok { color: #16A34A; }
+  .bad { color: #DC2626; }
+  button { width: 100%; padding: 8px; border: 0; border-radius: 6px; background: #2563EB; color: #FFF; font: bold 13px inherit; cursor: pointer; }
+  p { margin: 10px 0 0; font-size: 11px; color: #64748B; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h3>YB Scribe 登录态同步</h3>
+    <div id="state" class="state">读取状态…</div>
+    <button id="sync">立即同步一次</button>
+    <p>只读取当前浏览器已登录的 YouTube / Google 登录态，自动发给本机字幕工具。仅 127.0.0.1，不上传外网。每 3 分钟自动同步，软件重启无需重配。</p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

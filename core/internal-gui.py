@@ -42,6 +42,11 @@ _spec_probe = importlib.util.spec_from_file_location("yb_probe", os.path.join(CO
 probe = importlib.util.module_from_spec(_spec_probe)
 _spec_probe.loader.exec_module(probe)
 
+# 浏览器扩展登录态桥接（从日常已登录 Chrome/Edge 自动同步 Cookie，免小窗重登）
+_spec_bridge = importlib.util.spec_from_file_location("yb_bridge", os.path.join(CORE, "internal-cookie-bridge.py"))
+bridge = importlib.util.module_from_spec(_spec_bridge)
+_spec_bridge.loader.exec_module(bridge)
+
 # 外部歌词对齐入口（集中配置，失效时改一行）
 LYRIC_LINKS = [
     ("Lyrics Aligner", "主推 · 有 GitHub 源 · 浏览器本地跑不上传 · 需代理",
@@ -273,8 +278,22 @@ class App:
         self._load_last_result()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         auto.set_log_sink(self.push_log)   # 并发线程统一走线程安全日志队列
+        self.bridge_port = bridge.start()  # 启动本机 127.0.0.1 扩展同步服务
+        self._refresh_bridge_label()
         self.root.after(80, self._poll)
+        self.root.after(6000, self._tick_bridge)
         self._start_proxy_probe()          # 打开软件即后台自检出口，不阻塞界面
+
+    def _refresh_bridge_label(self):
+        if hasattr(self, "bridge_label"):
+            self.bridge_label.configure(text=bridge.bridge_text())
+
+    def _tick_bridge(self):
+        """每 6 秒刷新一次扩展同步状态，让界面及时反映「已连接」。"""
+        self._refresh_bridge_label()
+        if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
+            self._refresh_bridge_card()
+        self.root.after(6000, self._tick_bridge)
 
     # ---------- 主框架 ----------
     def _build_shell(self):
@@ -340,7 +359,8 @@ class App:
         head.pack(fill="x")
         tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
         tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 2 条并行，跑完自动补位，运行中也能继续追加。"
-                            "每条依次自动尝试「带 Cookie → 免 Cookie → 浏览器验证 → 音频转写」，打开即自检出口；被拦时自动跳过直抓，结果永久保存在包内「输出」。",
+                            "推荐先在「Cookie 设置」加载一次包内扩展，直接复用日常浏览器已登录的 YouTube，免小窗重登；"
+                            "每条依次自动尝试「带 Cookie → 免 Cookie → 浏览器验证（兜底）→ 音频转写」，结果永久保存在包内「输出」。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
         # 卡片 1：批量输入 + 操作
@@ -369,6 +389,9 @@ class App:
         self.cookie_badge.pack(side="left")
         self.guide_label = label(self.status_row, "", 9, color=C["muted"])
         self.guide_label.pack(side="left", padx=10)
+        self.bridge_label = tk.Label(self.status_row, text="● 扩展同步：未连接", font=(FONT, 9),
+                                     bg=C["card"], fg=C["muted"], anchor="e")
+        self.bridge_label.pack(side="right", padx=(0, 12))
         self.probe_label = tk.Label(self.status_row, text="● 出口自检中…", font=(FONT, 9),
                                     bg=C["card"], fg=C["muted"], anchor="e")
         self.probe_label.pack(side="right")
@@ -759,25 +782,25 @@ class App:
         self._sync_browser_hint()
 
     def _sync_browser_hint(self):
-        """说清能力差异：只有 Chromium 系能自动取稿；登录态需在独立窗口登录一次后长期复用。"""
+        """推荐用「方式零」扩展直接复用日常已登录浏览器；小窗口只作扩展未装时的兜底。"""
         if not hasattr(self, "browser_hint"):
             return
         choice = self._browser_choice_key()
         meta = next((x for x in self.window_browsers if x[1] == choice), None)
-        if meta and meta[3] == "cdp":
-            name = meta[0]
-            text = ("已选 %s（自动取稿）：前三路未出稿时弹出独立小窗口，登录/验证一次后自动取稿并关窗，"
-                    "登录态长期复用。日常浏览器已登录的会话因加密与调试限制无法直接借用，首次请在此窗口登录一次。"
-                    % name)
-        elif meta:
-            text = ("已选 %s：仅打开手动验证窗口，需要你自己登录/验证并复制字幕，软件不会自动取稿或关窗。"
-                    "想自动取稿请在上方切换到标「自动取稿」的浏览器。" % meta[0])
+        st = bridge.status()
+        if st.get("last_sync"):
+            prefix = "● 已通过扩展复用你日常 %s 的登录态，不必弹小窗。" % (st.get("browser") or "浏览器")
         else:
-            cdp_names = " / ".join(x[0] for x in self.window_browsers if x[3] == "cdp")
-            text = ("已选系统默认浏览器（%s）：仅打开手动验证窗口，需自行登录并复制字幕。"
+            prefix = "● 想免重登：到「Cookie 设置」加载一次包内扩展，直接复用日常 Chrome/Edge 登录态（推荐）。"
+        if meta and meta[3] == "cdp":
+            text = (prefix + " 当前兜底窗口选的是 %s：仅当扩展未连接、前三路都失败时才弹独立窗口。"
+                    % meta[0])
+        elif meta:
+            text = (prefix + " 当前兜底窗口选的是 %s：仅打开手动验证窗口，需自行登录并复制字幕。"
+                    % meta[0])
+        else:
+            text = (prefix + " 当前兜底窗口选的是系统默认浏览器（%s）：仅打开手动验证窗口。"
                     % (self.default_browser or "任意浏览器"))
-            if cdp_names:
-                text += "想自动取稿并自动关窗，可切换到 %s（不强制）。" % cdp_names
         self.browser_hint.configure(text=text)
 
     # ---------- 队列调度（最多 2 条并行，补位式） ----------
@@ -1099,12 +1122,23 @@ class App:
                           font=(FONT, 10, "bold"), bg=C["bad_bg"], fg=C["bad"], padx=12, pady=6)
         status.pack(anchor="w", pady=(0, 12))
 
+        card0 = Card(outer)
+        card0.pack_card(fill="x", pady=(0, 12))
+        c0g = tk.Frame(card0, padx=18, pady=14)
+        c0g.pack(fill="x")
+        label(c0g, "方式零 · 复用日常浏览器登录态（免重登，推荐）", 11, True, C["primary"]).pack(anchor="w")
+        label(c0g, "在已登录 YouTube 的 Chrome / Edge 加载一次包内「扩展」，登录态自动同步给本软件，"
+                   "以后不用再登录、也不用手动导 Cookie。",
+              9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 8))
+        btn(c0g, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
+        btn(c0g, "打开浏览器扩展管理页", self.on_open_extensions_page, primary=False).pack(side="left", padx=(8, 0))
+
         card1 = Card(outer)
         card1.pack_card(fill="x", pady=(0, 12))
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
         has_browser = bool(self.available_browsers)
-        label(c1, "方式一 · 一键登录并自动保存（免插件，推荐）" if has_browser
+        label(c1, "方式一 · 独立窗口一键登录（兜底，需在此窗口登录一次）" if has_browser
               else "方式一 · 一键登录（当前电脑不可用）", 11, True).pack(anchor="w")
         if has_browser:
             names = " / ".join(b[0] for b in self.available_browsers)
@@ -1240,6 +1274,7 @@ class App:
                 auto.stop()
         if self.cdp_running:
             self.cdp_cancel.set()
+        bridge.stop()
         self._close_cookie_guide()
         self.root.destroy()
 
@@ -1580,6 +1615,31 @@ class App:
         tk.Label(inner, text="YouTube 需要一次登录态 Cookie。全部在本页完成，不用手动改 TXT 文件。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
+        # 方式零：用官方扩展直接复用日常浏览器已登录的 YouTube 会话，免小窗重登
+        bcard = Card(inner)
+        bcard.pack_card(fill="x", pady=(0, 12))
+        bc = tk.Frame(bcard, padx=18, pady=14)
+        bc.pack(fill="x")
+        label(bc, "方式零 · 日常浏览器自动同步（免重登，推荐）", 11, True, C["primary"]).pack(anchor="w")
+        label(bc, "在你已经登录 YouTube 的 Chrome / Edge 里加载一次包内「扩展」文件夹，"
+                  "扩展每 3 分钟把当前登录态自动送给本软件。以后不弹小窗、不用重新登录、不用手动导出 cookies.txt，"
+                  "只走本机 127.0.0.1，不上传外网。",
+              9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
+        br = tk.Frame(bc, bg=C["card"])
+        br.pack(fill="x")
+        btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
+        btn(br, "打开浏览器扩展管理页", self.on_open_extensions_page, primary=False).pack(side="left", padx=(8, 0))
+        btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
+        self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
+        self.bridge_state_label.pack(anchor="w", pady=(8, 0))
+        for step in (
+            "1. 点「打开扩展文件夹」，记住里面的「扩展」文件夹位置",
+            "2. 点「打开浏览器扩展管理页」→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选「扩展」文件夹",
+            "3. 扩展图标出现 ✓ 即同步成功（配对码已自动读取，只需加载这一次；软件重启不用重配）",
+        ):
+            label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
+        self._refresh_bridge_card()
+
         card = Card(inner)
         card.pack_card(fill="x", pady=(0, 12))
         c0 = tk.Frame(card, padx=18, pady=14)
@@ -1598,7 +1658,7 @@ class App:
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
         has_browser = bool(self.available_browsers)
-        label(c1, "方式一 · 一键登录并自动保存（免插件，推荐）" if has_browser
+        label(c1, "方式一 · 独立窗口一键登录（兜底，需在此窗口登录一次）" if has_browser
               else "方式一 · 一键登录（未检测到适配浏览器）", 11, True).pack(anchor="w")
         if has_browser:
             names = " / ".join(b[0] for b in self.available_browsers)
@@ -1683,7 +1743,45 @@ class App:
             lambda: webbrowser.open("https://www.youtube.com/robots.txt"), primary=False).pack(side="left", padx=8)
         btn(r3, "打开 Cookie 文件夹", lambda: open_folder(COOKIE_DIR), primary=False).pack(side="left", padx=8)
 
+    # ---------- 浏览器扩展自动同步 ----------
+    def _refresh_bridge_card(self):
+        if not hasattr(self, "bridge_state_label"):
+            return
+        st = bridge.status()
+        ts = st.get("last_sync") or 0
+        code = bridge.pair_code()
+        if ts:
+            t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+            text = ("● 扩展已连接：%s 于 %s 同步了 %s 条 YouTube/Google 登录态（配对码 %s，"
+                    "本机端口 %s）。登录态会自动更新，无需再手动导 Cookie。" %
+                    (st.get("browser") or "浏览器", t, st.get("count", 0), code,
+                     getattr(self, "bridge_port", "")))
+            fg = C["ok"]
+        else:
+            text = ("● 等待扩展连接：本机同步服务已就绪（配对码 %s）；"
+                    "按上方 3 步在已登录 YouTube 的 Chrome / Edge 加载一次扩展即可。" % code)
+            fg = C["muted"]
+        self.bridge_state_label.configure(text=text, fg=fg)
+
+    def on_open_extension_dir(self):
+        if os.path.isdir(bridge.EXT_DIR):
+            open_folder(bridge.EXT_DIR)
+        else:
+            messagebox.showwarning("找不到扩展目录", "扩展文件夹不存在：%s" % bridge.EXT_DIR)
+
+    def on_open_extensions_page(self):
+        webbrowser.open("chrome://extensions")
+
+    def on_copy_pair_code(self):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(bridge.pair_code())
+            self.bridge_state_label.configure(text="● 配对码 %s 已复制，无需手动填写（扩展会自动读取）。" % bridge.pair_code())
+        except Exception:
+            pass
+
     def refresh_cookie_page(self):
+        self._refresh_bridge_card()
         ok, name, mtime = auto.cookie_info("youtube")
         level, detail = auto.cookie_expiry_info("youtube")
         _lvl, badge_text, bg, fg = self._cookie_badge_style()
