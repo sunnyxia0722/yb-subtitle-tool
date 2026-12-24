@@ -634,14 +634,16 @@ class App:
 
     # ---------- 队列调度（单后台线程，串行） ----------
     def _steps_for(self, task):
+        """自动链路：先秒抓现成字幕，抓不到就自动下载音频转文字，全程不弹黑窗口、不让用户选。"""
         mode = self.retry_modes.pop(task["id"], None)
+        asr_step = ("自动兜底：下载音频并本地转写（无需手动选择）", auto.ENGINE_A, ["--asr-only"])
         if mode == "asr":
             return [("方案 3：音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"])]
         if mode == "free":
-            return [("方案 1：免 Cookie 直取字幕（快）", auto.ENGINE_A2, None)]
+            return [("方案 1：免 Cookie 直取字幕（快）", auto.ENGINE_A2, None), asr_step]
         if task["plat"] == "bilibili":
-            return [("方案 1：B站字幕直取（免登录，不下载音频）", auto.ENGINE_B, None)]
-        return [("方案 1：带 Cookie 直抓字幕（快，不下载音频）", auto.ENGINE_A, ["--no-asr"])]
+            return [("方案 1：B站字幕直取（免登录，不下载音频）", auto.ENGINE_B, None), asr_step]
+        return [("方案 1：带 Cookie 直抓字幕（快，不下载音频）", auto.ENGINE_A, ["--no-asr"]), asr_step]
 
     def _schedule_queue(self):
         """主线程调用：空闲时启动下一条 waiting；缺 YouTube Cookie 时整队停在开工前。"""
@@ -689,7 +691,7 @@ class App:
             sys.stdout = LogTee(self)
             stopped = False
             try:
-                for label_text, script, extra in steps:
+                for idx, (label_text, script, extra) in enumerate(steps):
                     ok_run, result = auto.try_engine(script, label_text, extra_args=extra, env=env)
                     if ok_run:
                         self.q.put(("task_done", tid, True, result, False))
@@ -697,6 +699,9 @@ class App:
                     if auto._stop_requested:
                         stopped = True
                         break
+                    if idx + 1 < len(steps):
+                        self.push_log("\n[自动兜底] 现成字幕没拿到，自动下载音频并本地转写，无需手动选择"
+                                      "（不想等可点「停止」）。\n")
                 self.q.put(("task_done", tid, False, None, stopped))
             except Exception as e:
                 self.push_log("\n[界面异常] %s\n" % e)
@@ -723,7 +728,7 @@ class App:
             else:
                 task["status"] = "failed"
                 hint = auto._diagnose_hint(task["plat"] or "youtube", "subs")
-                task["error"] = hint or "未抓到字幕，可重试或点「音频」走本地转写"
+                task["error"] = hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理"
                 self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
 
         if stopped:
@@ -747,7 +752,7 @@ class App:
         done = sum(1 for t in self.tasks if t["status"] == "done")
         failed = sum(1 for t in self.tasks if t["status"] == "failed")
         if done or failed:
-            tail = "，可点「重试失败项」或单条「音频」兜底。" if failed else "，结果都在「输出」文件夹。"
+            tail = "，可点「重试失败项」或检查 Cookie / 代理后重试。" if failed else "，结果都在「输出」文件夹。"
             self.push_log("\n[队列完成] 成功 %d 条，失败 %d 条%s\n" % (done, failed, tail))
         self._refresh_queue_view()
         self._sync_mode_from_state()

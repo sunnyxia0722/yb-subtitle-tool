@@ -435,12 +435,12 @@ def diagnose(out, platform):
         if "page needs to be reloaded" in low or "unplayable" in low:
             return tip("YouTube 新版播放器要解 JS 校验，但包内的 JavaScript 运行时没找到。"
                        "请确认 runtime\\JS运行时\\node.exe 这个文件还在，别单独删它。"), False
-        return tip("YouTube 抓字幕失败，可把黑窗口截图发来排查。"), False
+        return tip("YouTube 抓字幕失败，可把运行日志截图发来排查。"), False
 
     # ---- B站 专属 ----
     if "sign in to confirm" in low or "members only" in low or "premium member" in low:
         return tip("该视频需要登录或大会员。可试：重新导出 Cookie 放进「Cookie」文件夹；仍不行则该内容需会员。"), False
-    return tip("B站抓字幕失败，可把黑窗口截图发来排查。"), True
+    return tip("B站抓字幕失败，可把运行日志截图发来排查。"), True
 
 
 def diagnose_audio(out, platform):
@@ -483,7 +483,7 @@ def diagnose_audio(out, platform):
     if "format is not available" in low:
         return tip("音频格式不可用（常见于出口 IP 或登录态问题）。换个代理节点，或重新导出 Cookie 后再试。")
     # ---- 兜底 ----
-    return tip("音频下载失败，可把黑窗口截图发来排查，或走下面的手动方式。")
+    return tip("音频下载失败，可把运行日志截图发来排查，或走下面的手动方式。")
 
 
 def fmt_time(sec):
@@ -917,10 +917,10 @@ def main():
     if not subs:
         if no_asr:
             # 方案2：只带 Cookie 抓字幕，抓不到就干净返回，绝不下载音频。
-            # 让总控据此回到菜单，由用户决定重试配 Cookie 还是改走音频。
+            # 总控会自动接上音频转写，全程无需用户做选择。
             reason, _ = diagnose(last_out, platform)
             print("\n没抓到字幕：", reason)
-            print("（这一路只试字幕、不下载音频。回到菜单可重试配 Cookie，或改选音频。）")
+            print("（这一路只试字幕、不下载音频；总控将自动下载音频转文字。）")
             clean_tmp()
             return
         if asr_only:

@@ -5,11 +5,10 @@
 用户只需：把链接写进「步骤1：输入链接.txt」第一行 → 双击「启动 YB Scribe.bat」或备用 bat。
 
 策略（2026-12-24 定稿）：
-  YouTube  Cookie 优先：有 Cookie 直接带 Cookie 直抓字幕（几秒、不碰音频）；
-           没 Cookie 主动提醒配置（1 配好继续 / 2 免 Cookie 试）；
-           免 Cookie 失败后本窗口永久禁用 2，只剩 1（配 Cookie 重试）和 3（音频，最后手段）。
-  B站      保持现状：匿名 API 直取（几秒、不碰音频），失败后再给 2 / 3。
-  多份 Cookie 按修改时间最新优先，提示里要求"覆盖"旧文件。
+  全自动链路，不读 stdin、不让用户在黑窗口选：
+    先秒抓现成字幕（YouTube 带 Cookie / B站匿名 API）；
+    抓不到自动下载音频并本地转写（--asr-only）；仍失败则打印诊断安静返回。
+  GUI 与命令行共用同一套自动流程；多份 Cookie 按修改时间最新优先。
 """
 import os
 import sys
@@ -357,134 +356,20 @@ def _diagnose_hint(platform, stage="subs"):
         return ""
 
 
-def manual_fallback(platform):
-    print("\n" + "=" * 56)
-    print("两条自动路线都没成功，还有一条备用路（平时用不到）：")
-    print("=" * 56)
-    if platform == "youtube":
-        print("1. 电脑浏览器打开视频，点标题下方的简介框展开，拉到最底点「显示文字稿」。")
-        print("2. 在文字稿面板里全选复制文字（Ctrl+A → Ctrl+C）。")
-    else:
-        print("1. 电脑浏览器打开视频，点「AI小助手」生成字幕。")
-        print("2. 把里面的字幕文字全选复制（Ctrl+A → Ctrl+C）。")
-    print("3. 回到本工具，双击「备用步骤（前两步失败才用）.bat」，按提示回车。")
-    print("   会自动整理成同样格式的 TXT，存进「输出」文件夹。")
-    print("\n说明：有些视频需要登录、会员或受版权保护，任何自动工具都拿不到，")
-    print("      只能用平台自己显示的文字这条路。")
-
-
-def _cookie_guide(pname):
-    print("     Cookie 怎么弄：打开「使用说明.txt」找到 Cookie 那一节，")
-    print("     用浏览器打开这个 %s 视频页，按说明导出 Cookie，" % pname)
-    print("     覆盖放进「Cookie」文件夹（不用改名），再回来输入 1。")
-
-
-def ask_input(prompt):
-    """统一读输入；EOF / Ctrl+C 时安静退出。"""
-    try:
-        return input(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
-        print("\n已取消。")
-        return None
-
-
-def choose_fallback(platform, free_ok=True):
-    """方案1 失败后的交互。
-    free_ok=False：免 Cookie 路线已被判定不可用，永久禁用 2，只剩 1（配 Cookie 重试）和 3（音频）。
-    连续 3 次带 Cookie 失败 → 展示诊断原因，继续让用户决定，不再自动强推音频。
-    """
-    pname = "YouTube" if platform == "youtube" else "B站"
-    fails = 0
-    # 诊断入场：先亮出引擎真实原因，避免用户盲目反复重导 Cookie
-    hint = _diagnose_hint(platform, "subs")
-    if hint:
-        print("\n[诊断] " + hint.replace("\n", "\n       "))
-    while True:
-        print("\n" + "=" * 56)
-        if free_ok:
-            print("这个视频的现成字幕没拿到。当前视频来自【%s】" % pname)
-            print("-" * 56)
-            print("【2】配好 Cookie 后重试 —— 快，几秒出稿（推荐）")
-            _cookie_guide(pname)
-            print("【3】直接音频转写 —— 不用配 Cookie，但比较慢")
-            print("-" * 56)
-            choice = ask_input("请输入 2 或 3：")
-        else:
-            print("免 Cookie 路线在当前网络下已被拦，本窗口不再提供（2 已禁用）。")
-            print("当前视频来自【%s】—— 音频是最后手段，建议先试 1。" % pname)
-            print("-" * 56)
-            print("【1】配好 Cookie 后按 1 重试 —— 快，几秒出稿（推荐）")
-            _cookie_guide(pname)
-            print("【3】直接下载音频转文字 —— 慢，建议先试 1")
-            print("-" * 56)
-            choice = ask_input("请输入 1 或 3：")
-        if choice is None:
-            return False, None
-        if (free_ok and choice == "2") or (not free_ok and choice == "1"):
-            fails += 1
-            cp = cookie_file(platform)
-            if not cp:
-                print("\n[检测] 还没在「Cookie」文件夹里找到 %s 的 Cookie。" % pname)
-                print("       确认导出文件已放进「Cookie」文件夹并覆盖旧文件，再回来输入 1；")
-                print("       或者输入 3 走音频（慢，建议先试 1）。")
-            else:
-                print("\n[检测] 找到 %s Cookie（%s），带登录态重试抓字幕（不下载音频）..." %
-                      (pname, os.path.basename(cp)))
-                ok, result = try_engine(ENGINE_A, "方案 2：带 Cookie 抓字幕（不出稿就回菜单）",
-                                        extra_args=["--no-asr"])
-                if ok:
-                    return True, result
-                hint = _diagnose_hint(platform, "subs")
-                if hint:
-                    print("\n[诊断] " + hint.replace("\n", "\n       "))
-                print("\n[没抓到] 若提示 Cookie 已失效/被轮换 → 重新导出覆盖原文件，再输入 1；")
-                print("         若是视频无字幕、会员专属或受保护 → 重导 Cookie 无用，输入 3 或走手动方式。")
-            if fails >= 3:
-                print("\n已经试了 3 次没成功，建议按上面的诊断处理，或输入 3 走音频转写。")
-        elif choice == "3":
-            return try_engine(ENGINE_A, "方案 3：音频转写", extra_args=["--asr-only"])
-        else:
-            want = "2 或 3" if free_ok else "1 或 3"
-            print("只认 %s ——【%s】配Cookie重试（快）【3】音频转写（慢）。请重新输入。" %
-                  (want, "2" if free_ok else "1"))
-
-
-def youtube_cookie_gate(platform):
-    """YouTube 启动引导：没 Cookie 时主动提醒，1 配好继续 / 2 仍用免 Cookie 试。
-    返回 (是否直接进入抓取, 是否出稿, 新文件路径)。
-    选 1 时当场重新检测文件夹，只走带 Cookie，不再白撞免 Cookie 的墙。"""
-    pname = "YouTube"
-    while True:
-        print("\n" + "=" * 56)
-        print("[检测] 没找到 %s Cookie。免 Cookie 方式大概率会被 YouTube 拦住。" % pname)
-        print("       建议先配一次 Cookie，配好后基本不用再管（见「使用说明.txt」）。")
-        print("-" * 56)
-        print("【1】已配好 Cookie，按 1 继续（不用关这个窗口）")
-        print("【2】暂不配，仍用免 Cookie 免费试（可能失败）")
-        print("-" * 56)
-        choice = ask_input("请输入 1 或 2：")
-        if choice is None:
-            return True, False, None
-        if choice == "1":
-            cp = cookie_file(platform)
-            if not cp:
-                print("\n[检测] 还没找到 %s Cookie。" % pname)
-                print("       确认导出的 .txt 已放进「Cookie」文件夹并覆盖旧文件，再回来输入 1；")
-                print("       或者输入 2 用免 Cookie 免费试。")
-                continue
-            print("\n[检测] 找到 %s Cookie（%s），带登录态直抓字幕（不下载音频）..." %
-                  (pname, os.path.basename(cp)))
-            ok, result = try_engine(ENGINE_A, "方案 1：带 Cookie 直抓字幕（快，不下载音频）",
-                                    extra_args=["--no-asr"])
-            return True, ok, result
-        if choice == "2":
-            ok, result = try_engine(ENGINE_A2, "方案 1：免 Cookie 直取字幕（快）")
-            return True, ok, result
-        print("只认 1 或 2 ——【1】配好 Cookie 继续【2】仍用免 Cookie 试。请重新输入。")
+def manual_hint(platform):
+    """两路都没成功时给一句不打断流程的提示（不再读 stdin、不让用户输入/选择）。"""
+    print("\n[提示] 自动抓字幕与音频转写都没成功，可在界面查看诊断结果；")
+    print("       若视频需要登录、会员或受版权保护，请直接在浏览器打开视频页手动复制文字稿。")
 
 
 def process(url):
-    """完整跑一次任务，返回 (是否出稿, 新文件路径)。GUI 与黑窗口共用。"""
+    """完整跑一次任务，返回 (是否出稿, 新文件路径)。GUI 与命令行共用。
+
+    自动链路（全程无需选择、不读 stdin）：
+      1) 先秒抓现成字幕（YouTube 带 Cookie / B站匿名 API）；
+      2) 抓不到就自动下载音频并本地转写；
+      3) 仍失败则打印诊断，安静返回。
+    """
     global _stop_requested
     _stop_requested = False
     platform = platform_of(url)
@@ -496,28 +381,30 @@ def process(url):
     print("链接：%s" % url[:90])
     os.makedirs(OUT_DIR, exist_ok=True)
 
-    ok = False
-    result = None
+    steps = []
     if platform == "youtube":
         ready, _ = cookie_ready("youtube")
         if ready:
             cp = cookie_file("youtube")
             print("[检测] 已找到 YouTube Cookie（%s），直接带 Cookie 抓字幕。" % os.path.basename(cp))
-            ok, result = try_engine(ENGINE_A, "方案 1：带 Cookie 直抓字幕（快，不下载音频）",
-                                    extra_args=["--no-asr"])
-            if not ok and not _stop_requested:
-                ok, result = choose_fallback(platform, free_ok=False)
+            steps.append(("方案 1：带 Cookie 直抓字幕（快，不下载音频）", ENGINE_A, ["--no-asr"]))
         else:
-            _handled, ok, result = youtube_cookie_gate(platform)
-            if not ok and not _stop_requested:
-                # 无论选 1（带 Cookie）还是选 2（免 Cookie）失败，都永久禁用 2，只剩 1 和 3
-                ok, result = choose_fallback(platform, free_ok=False)
+            print("[检测] 未配置 YouTube Cookie，先用免 Cookie 方式尝试直取字幕。")
+            steps.append(("方案 1：免 Cookie 直取字幕（快）", ENGINE_A2, None))
     else:
-        # B站 API 直取：几秒出稿、匿名、完全不下载音频（B站逻辑不动）
-        ok, result = try_engine(ENGINE_B, "方案 1：B站字幕直取（免登录，不下载音频）")
-        if not ok and not _stop_requested:
-            ok, result = choose_fallback(platform, free_ok=True)
+        steps.append(("方案 1：B站字幕直取（免登录，不下载音频）", ENGINE_B, None))
+    steps.append(("自动兜底：下载音频并本地转写（无需手动选择）", ENGINE_A, ["--asr-only"]))
 
+    ok, result = False, None
+    for idx, (label, script, extra) in enumerate(steps):
+        ok, result = try_engine(script, label, extra_args=extra)
+        if ok or _stop_requested:
+            break
+        if idx + 1 < len(steps):
+            print("\n[自动兜底] 现成字幕没拿到，自动下载音频并本地转写，无需手动选择。")
+
+    if _stop_requested:
+        return False, None
     if ok and result:
         print("\n" + "=" * 56)
         print("完成！文字稿已生成：")
@@ -528,9 +415,12 @@ def process(url):
                 os.startfile(OUT_DIR)
             except Exception:
                 pass
-    elif not _stop_requested:
-        manual_fallback(platform)
-    return ok, result
+        return True, result
+    hint = _diagnose_hint(platform, "subs")
+    if hint:
+        print("\n[诊断] " + hint.replace("\n", "\n       "))
+    manual_hint(platform)
+    return False, None
 
 
 def main():
