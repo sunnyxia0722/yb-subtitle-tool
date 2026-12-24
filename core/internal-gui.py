@@ -15,7 +15,7 @@ import threading
 import subprocess
 import webbrowser
 import tkinter as tk
-from tkinter import messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.path.dirname(os.path.abspath(__file__))
@@ -195,6 +195,29 @@ def label(master, text, size=10, bold=False, color=None, **kw):
                     bg=C["card"], fg=color or C["text"], anchor="w", justify="left", **kw)
 
 
+def browser_dropdown(master, variable, values):
+    """只读下拉框：点一下展开、再点一下收起、点外面自动收起。
+
+    tk 原生 OptionMenu 在菜单展开后再点按钮会重新弹出，用户没法「不选退出」，
+    改用 Windows 原生只读 Combobox，展开/收起行为符合直觉。
+    """
+    vals = list(values)
+    st = ttk.Style()
+    st.configure("YB.TCombobox", font=(FONT, 9), foreground=C["text"],
+                 fieldbackground="#FFFFFF", background="#FFFFFF",
+                 borderwidth=1, relief="flat", padding=(6, 3))
+    st.map("YB.TCombobox",
+           fieldbackground=[("readonly", "#FFFFFF")],
+           foreground=[("readonly", C["text"])],
+           selectbackground=[("readonly", "#FFFFFF")],
+           selectforeground=[("readonly", C["text"])])
+    widest = max((sum(2 if ord(ch) > 127 else 1 for ch in str(v)) for v in vals), default=12)
+    cb = ttk.Combobox(master, textvariable=variable, values=vals,
+                      state="readonly", style="YB.TCombobox",
+                      width=min(48, max(18, widest + 4)))
+    return cb
+
+
 class LogTee:
     """把子进程输出实时转到日志区，兼容 utf-8/gbk 解码与 \\r 进度条。"""
 
@@ -224,6 +247,7 @@ class App:
         self.proxy_probe = {"level": "checking", "reason": "检测中…", "proxy": ""}
         self.proxy_probe_ts = 0.0     # 上次出口自检时间，超过 2 分钟在队列启动时刷新
         self.finish_reported = False  # 本轮队列完成提示只打一次
+        self._queue_started_at = None  # 本轮队列开始时间，用于完成后展示总耗时
         self.task_attempts = {}       # 每条任务依次尝试过的方案与结果，用于失败时明示「已换过方法」
         self.task_progress = {}       # task_id -> 当前方案/开始时间/预估耗时，用于主界面一行动态进度
         self._last_progress_text = ""
@@ -243,6 +267,10 @@ class App:
             ext_choices.append(disp)
             self.ext_browser_map[disp] = key
         self.ext_browser_var = tk.StringVar(value=ext_choices[0] if ext_choices else "")
+        self.ext_browser_var.trace_add("write", lambda *_: self._refresh_bridge_card())
+        self.install_ext_buttons = []   # 所有「一键安装扩展」按钮，装过后统一置灰
+        self.btn_reload_ext = None
+        self._elapsed_labels = {}       # task_id -> 任务行耗时标签（原地刷新，不重建按钮）
         self.mode = "idle"
         self.current_page = "抓字幕"
         self.last_result = None
@@ -270,6 +298,7 @@ class App:
         self._refresh_bridge_label()
         self.root.after(80, self._poll)
         self.root.after(6000, self._tick_bridge)
+        self.root.after(1000, self._tick_queue_elapsed)
         self._start_proxy_probe()          # 打开软件即后台自检出口，不阻塞界面
 
     def _refresh_bridge_label(self):
@@ -536,7 +565,8 @@ class App:
             seen.add(u)
         for u, plat in accepted:
             self.tasks.append({"id": self._next_id(), "url": u, "plat": plat,
-                               "status": "waiting", "result": None, "error": ""})
+                               "status": "waiting", "result": None, "error": "",
+                               "started_at": None, "elapsed": None})
         if clear:
             self.link_input.delete("1.0", "end")
         msgs = []
@@ -563,7 +593,42 @@ class App:
             self.link_input.insert("1.0", link + "\n")
             self.push_log("\n[导入] 已从「步骤1：输入链接.txt」读取链接。\n")
 
+    @staticmethod
+    def _fmt_elapsed(sec):
+        """把秒数格式化成易读的耗时文案。"""
+        sec = max(0.0, float(sec or 0))
+        if sec < 60:
+            return "%.1f 秒" % sec
+        m, s = divmod(int(sec), 60)
+        if m < 60:
+            return "%d 分 %02d 秒" % (m, s)
+        h, m = divmod(m, 60)
+        return "%d 小时 %02d 分" % (h, m)
+
+    def _elapsed_text(self, t):
+        if t.get("elapsed") is not None:
+            return "耗时 " + self._fmt_elapsed(t["elapsed"])
+        if t["status"] == "running" and t.get("started_at"):
+            return "已用 " + self._fmt_elapsed(time.time() - t["started_at"])
+        return ""
+
+    def _tick_queue_elapsed(self):
+        """每秒原地刷新运行中任务的「已用」时间，不重建整行（避免打断按钮点击）。"""
+        if any(t["status"] == "running" for t in self.tasks):
+            for t in self.tasks:
+                lbl = self._elapsed_labels.get(t["id"])
+                if lbl is not None:
+                    try:
+                        if lbl.winfo_exists():
+                            txt = self._elapsed_text(t)
+                            if lbl.cget("text") != txt:
+                                lbl.configure(text=txt)
+                    except tk.TclError:
+                        pass
+        self.root.after(1000, self._tick_queue_elapsed)
+
     def _refresh_queue_view(self):
+        self._elapsed_labels.clear()
         for w in self.queue_rows.winfo_children():
             w.destroy()
         active = sum(1 for t in self.tasks if t["status"] in ("waiting", "running"))
@@ -617,6 +682,10 @@ class App:
 
         ops = tk.Frame(row, bg=bg)
         ops.pack(side="right", padx=(0, 6))
+        el_lbl = tk.Label(ops, text=self._elapsed_text(t), font=(FONT, 8),
+                          bg=bg, fg=C["muted"], anchor="w")
+        el_lbl.pack(side="left", padx=(0, 8))
+        self._elapsed_labels[t["id"]] = el_lbl
         st = t["status"]
         if st == "waiting":
             pos = waiting_ids.index(t["id"])
@@ -680,6 +749,8 @@ class App:
         t["status"] = "waiting"
         t["error"] = ""
         t["result"] = None
+        t["started_at"] = None
+        t["elapsed"] = None
         if mode != "normal":
             self.retry_modes[tid] = mode
         else:
@@ -694,6 +765,8 @@ class App:
                 t["status"] = "waiting"
                 t["error"] = ""
                 t["result"] = None
+                t["started_at"] = None
+                t["elapsed"] = None
                 n += 1
         if n:
             self.push_log("\n[队列] 重新加入 %d 条失败任务。\n" % n)
@@ -915,9 +988,13 @@ class App:
         self.queue_running = True
         self.running = True
         self.finish_reported = False
+        if self._queue_started_at is None:
+            self._queue_started_at = time.time()
         to_start = waiting[:free]
         for task in to_start:
             task["status"] = "running"
+            task["started_at"] = time.time()
+            task["elapsed"] = None
             total = sum(1 for t in self.tasks if t["status"] == "running")
             self.url_var.set(task["url"])
             auto.write_link(task["url"])
@@ -1005,6 +1082,8 @@ class App:
         self.task_progress.pop(tid, None)
         task = next((t for t in self.tasks if t["id"] == tid), None)
         if task:
+            task["elapsed"] = max(0.0, time.time() - (task.get("started_at") or time.time()))
+            cost = "，耗时 %s" % self._fmt_elapsed(task["elapsed"])
             if stopped:
                 task["status"] = "canceled"
                 task["error"] = "已暂停" if self.paused else "已停止"
@@ -1012,14 +1091,14 @@ class App:
                 task["status"] = "done"
                 task["result"] = result
                 self.set_last_result(result)
-                self.push_log("\n[完成] 第 %s 条文字稿：%s（尝试过程：%s）\n" %
-                              (tid, result, " → ".join(tried) if tried else "方案 1"))
+                self.push_log("\n[完成] 第 %s 条文字稿：%s（尝试过程：%s%s）\n" %
+                              (tid, result, " → ".join(tried) if tried else "方案 1", cost))
             else:
                 task["status"] = "failed"
                 hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
                 tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
                 task["error"] = tried_txt + (hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理")
-                self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
+                self.push_log("\n[未出稿] 第 %s 条：%s%s\n" % (tid, task["error"], cost))
 
         self.running = any(t["status"] == "running" for t in self.tasks)
         self.queue_running = self.running or any(t["status"] == "waiting" for t in self.tasks)
@@ -1053,11 +1132,15 @@ class App:
         if self.finish_reported:
             return
         self.finish_reported = True
+        queue_cost = ""
+        if self._queue_started_at:
+            queue_cost = "，总耗时 %s" % self._fmt_elapsed(time.time() - self._queue_started_at)
+            self._queue_started_at = None
         done = sum(1 for t in self.tasks if t["status"] == "done")
         failed = sum(1 for t in self.tasks if t["status"] == "failed")
         if done or failed:
             tail = "，可点「重试失败项」或检查 Cookie / 代理后重试。" if failed else "，结果都在「输出」文件夹。"
-            self.push_log("\n[队列完成] 成功 %d 条，失败 %d 条%s\n" % (done, failed, tail))
+            self.push_log("\n[队列完成] 成功 %d 条，失败 %d 条%s%s\n" % (done, failed, queue_cost, tail))
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
@@ -1114,11 +1197,11 @@ class App:
                    "不用另输账号密码、不用手动导 Cookie。",
               9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 8))
         if self.ext_browser_map:
-            om0 = tk.OptionMenu(c0g, self.ext_browser_var, *self.ext_browser_map.keys())
-            om0.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
-                          highlightthickness=1, highlightbackground=C["border"])
+            om0 = browser_dropdown(c0g, self.ext_browser_var, list(self.ext_browser_map.keys()))
             om0.pack(side="left")
-            btn(c0g, "一键安装扩展", self.on_one_click_ext, primary=False).pack(side="left", padx=(8, 0))
+            b_install = btn(c0g, "一键安装扩展", self.on_one_click_ext, primary=False)
+            b_install.pack(side="left", padx=(8, 0))
+            self.install_ext_buttons.append(b_install)
         btn(c0g, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
 
         card2 = Card(outer)
@@ -1145,6 +1228,7 @@ class App:
         btn(foot, "取消（稍后配置）", self._close_cookie_guide, primary=False).pack(side="right")
         btn(foot, "打开完整 Cookie 设置页",
             lambda: (self._close_cookie_guide(), self.show_page("Cookie")), primary=False).pack(side="right", padx=(8, 0))
+        self._refresh_bridge_card()
 
     def on_start(self):
         """点「开始队列」：输入区还有未加入的链接时自动入队，然后启动调度。"""
@@ -1575,7 +1659,8 @@ class App:
         label(bc, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
         label(bc, "在下方选择你平时已登录 YouTube 的浏览器（自动检测本机已装浏览器并标注登录状态），"
                   "加载一次包内「扩展」文件夹，扩展每 30 秒校验、YouTube/Google 登录态变化后即时自动送给本软件。不用另输账号密码、"
-                  "不用手动导出 cookies.txt；同一浏览器只装一次，重复点「一键安装扩展」会先检测并提醒，不会重复安装。"
+                  "不用手动导出 cookies.txt；同一浏览器只装一次，装好后「一键安装扩展」会自动置灰不可点，"
+                  "绝不自动启动浏览器或重复安装，需要管理扩展请点「打开扩展管理页」。"
                   "装卸/重载全程会单独新开一个浏览器窗口完成，不改动你当前窗口的任何标签页（仍用同一配置文件，登录态不变）。"
                   "重要：Chrome / Edge 规定「加载已解压」的扩展必须保持「开发者模式」开启才会运行，"
                   "装完不能关（关掉会停用扩展，不会卸载）；扩展权限已最小化（只取 youtube.com / google.com，"
@@ -1584,13 +1669,20 @@ class App:
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
         if self.ext_browser_map:
-            om = tk.OptionMenu(br, self.ext_browser_var, *self.ext_browser_map.keys())
-            om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
-                         highlightthickness=1, highlightbackground=C["border"])
+            om = browser_dropdown(br, self.ext_browser_var, list(self.ext_browser_map.keys()))
             om.pack(side="left")
-            btn(br, "一键安装扩展", self.on_one_click_ext, primary=False).pack(side="left", padx=(8, 0))
-            btn(br, "重新加载扩展", self.on_reload_ext, primary=False).pack(side="left", padx=(8, 0))
+            self.btn_install_ext = btn(br, "一键安装扩展", self.on_one_click_ext, primary=False)
+            self.btn_install_ext.pack(side="left", padx=(8, 0))
+            self.install_ext_buttons.append(self.btn_install_ext)
+            self.btn_reload_ext = btn(br, "重新加载扩展", self.on_reload_ext, primary=False)
+            self.btn_reload_ext.pack(side="left", padx=(8, 0))
+            btn(br, "打开扩展管理页",
+                lambda: self.on_open_extensions_page(
+                    self.ext_browser_map.get(self.ext_browser_var.get())),
+                primary=False).pack(side="left", padx=(8, 0))
         else:
+            self.btn_install_ext = None
+            self.btn_reload_ext = None
             label(br, "未检测到支持扩展的 Chromium 系浏览器，请用下方备用方式导入 cookies.txt", 9, color=C["bad"]).pack(side="left")
         btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
@@ -1727,7 +1819,7 @@ class App:
             elif hit:
                 text = ("● 检测到浏览器里已装扩展，但尚未同步成功。请点扩展图标 →「立即同步一次」；"
                         "若扩展被停用，说明「开发者模式」被关闭了，需在扩展页重新打开。"
-                        "（同一浏览器无需重复点「一键安装扩展」）")
+                        "（已装扩展的浏览器「一键安装扩展」已置灰；如需管理请点「打开扩展管理页」）")
                 fg = C["warn"]
             else:
                 text = ("● 等待扩展连接：本机同步服务已就绪（配对码 %s）；"
@@ -1735,6 +1827,36 @@ class App:
                         "装好后每 30 秒校验、登录态变化即时同步，软件重启无需重配。" % code)
                 fg = C["muted"]
         self.bridge_state_label.configure(text=text, fg=fg)
+
+        self._sync_ext_buttons()
+
+    def _sync_ext_buttons(self):
+        """单安装守卫：所选浏览器已装扩展时，把「一键安装扩展」置灰，
+        杜绝「弹窗提示已安装 + 又自动拉起浏览器开窗口」的矛盾行为。"""
+        alive = []
+        for b in self.install_ext_buttons:
+            try:
+                if b.winfo_exists():
+                    alive.append(b)
+            except tk.TclError:
+                pass
+        self.install_ext_buttons = alive
+        sel_key = self.ext_browser_map.get(self.ext_browser_var.get())
+        sel_info = ext_helper.detect_installed(sel_key) if sel_key else {}
+        is_installed = bool(sel_info.get("installed"))
+        for b in alive:
+            b.configure(text="已安装扩展（无需重装）" if is_installed else "一键安装扩展",
+                        state="disabled" if is_installed else "normal",
+                        cursor="arrow" if is_installed else "hand2",
+                        fg=C["muted"] if is_installed else C["text"])
+        if self.btn_reload_ext is not None:
+            try:
+                if self.btn_reload_ext.winfo_exists():
+                    self.btn_reload_ext.configure(state="normal" if is_installed else "disabled",
+                                                  cursor="hand2" if is_installed else "arrow",
+                                                  fg=C["text"] if is_installed else C["muted"])
+            except tk.TclError:
+                pass
 
     def on_open_extension_dir(self):
         if os.path.isdir(bridge.EXT_DIR):
@@ -1772,6 +1894,7 @@ class App:
         if hasattr(self, "bridge_state_label"):
             self.bridge_state_label.configure(text="● " + msg, fg=C["primary"])
         self.push_log("\n[扩展安装] " + msg + "\n")
+        self._sync_ext_buttons()
 
     def on_reload_ext(self, browser_key=None):
         """让已装扩展加载磁盘上的新版本：打开扩展页并自动点「重新加载」（不会重装、不会移除）。"""
@@ -1818,7 +1941,7 @@ class App:
             messagebox.showwarning("没找到浏览器", "没检测到 %s，请先在已登录 YouTube 的浏览器手动打开扩展页。" % browser_key)
             return
 
-        # 单安装守卫：同一浏览器只装一次，装过就提醒，绝不重复触发「加载已解压」
+        # 单安装守卫：同一浏览器只装一次；已装时只提示，绝不自动启动浏览器窗口
         info = ext_helper.detect_installed(browser_key)
         if info.get("installed"):
             bname = self.ext_browser_map and next(
@@ -1826,34 +1949,34 @@ class App:
                 browser_key)
             if not info.get("same_dir"):
                 msg = ("%s 已经装过「%s」，但加载的是另一个文件夹里的旧版本。\n\n"
-                       "同一浏览器只准装一份：请先到扩展页把旧扩展点「移除」，"
+                       "同一浏览器只准装一份：请先点本页「打开扩展管理页」把旧扩展「移除」，"
                        "再回来点「一键安装扩展」。" % (bname, ext_helper.EXT_NAME))
                 messagebox.showinfo("已安装其它位置的扩展", msg, parent=self.root)
                 self.bridge_state_label.configure(text="● " + msg, fg=C["warn"])
-                self.on_open_extensions_page(browser_key)
                 return
             if not info.get("dev_mode") or not info.get("enabled"):
                 msg = ("%s 已经装过「%s」，但目前是停用状态。\n\n"
                        "Chrome / Edge 规定：「加载已解压」的扩展必须保持「开发者模式」打开才会运行，"
                        "关闭开发者模式会把它停用（不会卸载）。\n"
-                       "请在扩展页重新打开「开发者模式」，无需重复安装。"
+                       "请点本页「打开扩展管理页」重新打开「开发者模式」，无需重复安装。"
                        % (bname, ext_helper.EXT_NAME))
                 messagebox.showinfo("扩展已安装但被停用", msg, parent=self.root)
                 self.bridge_state_label.configure(text="● " + msg, fg=C["warn"])
-                self.on_open_extensions_page(browser_key)
                 return
             if info.get("outdated"):
-                # 浏览器不会热更新「加载已解压」的扩展：自动点一次「重新加载」让新版生效
-                self.q.put(("ext_status", "检测到 %s 的扩展是旧版，正在自动点「重新加载」更新…" % bname))
-                self.on_reload_ext(browser_key)
+                msg = ("%s 的扩展是旧版，浏览器不会热更新文件。\n\n"
+                       "请点本页「重新加载扩展」让新版生效，无需重复安装，也不会自动打开浏览器窗口。" % bname)
+                messagebox.showinfo("扩展需要重新加载", msg, parent=self.root)
+                self.bridge_state_label.configure(text="● " + msg, fg=C["warn"])
                 return
-            msg = ("%s 已经装过「%s」，同一浏览器不需要重复安装。\n\n"
+            msg = ("%s 已经装过「%s」，同一浏览器不需要重复安装；按钮已自动置灰，"
+                   "不会再启动浏览器或重复安装。\n\n"
                    "若首页仍显示「扩展同步：未连接」，点浏览器右上角扩展图标 →「立即同步一次」；"
                    "若扩展图标停在「同步中…」不动，点「重新加载扩展」即可。"
                    % (bname, ext_helper.EXT_NAME))
             messagebox.showinfo("已安装，无需重复安装", msg, parent=self.root)
             self.bridge_state_label.configure(text="● " + msg, fg=C["ok"])
-            self.on_open_extensions_page(browser_key)
+            self._sync_ext_buttons()
             return
 
         def set_clipboard(text):
