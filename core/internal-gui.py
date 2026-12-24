@@ -364,7 +364,7 @@ class App:
         brow = tk.Frame(inner, bg=C["card"])
         brow.pack(fill="x", pady=(8, 0))
         label(brow, "验证窗口浏览器", 9, True).pack(side="left")
-        avail_keys = [k for _, k in self.available_browsers]
+        avail_keys = [x[1] for x in self.available_browsers]
         brow_choices = [("默认浏览器（任意）", "default")]
         if "chrome" in avail_keys:
             brow_choices.append(("Chrome", "chrome"))
