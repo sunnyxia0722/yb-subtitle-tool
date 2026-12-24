@@ -18,7 +18,7 @@ import urllib.request
 import urllib.error
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
-LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
+LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE") or os.path.join(BASE, "步骤1：输入链接.txt")
 JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
 OUT_DIR = (os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID, "输出")
            if JOB_ID else os.path.join(BASE, "输出"))
@@ -234,7 +234,7 @@ def write_log(vid, n, url):
 
 def main():
     print("=" * 56)
-    print("路线A2：免 Cookie 直取 YouTube 字幕")
+    print("[免 Cookie 路线] 免 Cookie 直取 YouTube 字幕")
     print("=" * 56)
     url = read_link()
     if not url:
@@ -266,6 +266,7 @@ def main():
     except Exception as e:
         print("\n[失败] 连接 YouTube 出错：", type(e).__name__)
         print("  多半是代理/网络问题。请确认代理已开、节点可用，稍后重试。")
+        print("[免 Cookie 路线] 本次未出稿，总控自动切换下一方案（音频转写）。")
         return
 
     ps = data.get("playabilityStatus", {})
@@ -282,12 +283,13 @@ def main():
             print("  这个视频在当前网络下不可观看（常见于地区限制或视频本身被锁）。")
         else:
             print("  可换个代理节点重试；仍不行就走路线B（平台自带字幕复制）。")
+        print("\n[免 Cookie 路线] 本次未出稿，总控自动切换下一方案（音频转写）。")
         return
 
     tracks = data.get("captions", {}).get("playerCaptionsTracklistRenderer", {}).get("captionTracks", [])
     if not tracks:
         print("\n[没有现成字幕轨] 这条视频没有可直接下载的字幕。")
-        print("  请改用「步骤2：一键抓字幕.bat」（会自动下载音频做语音识别转写）。")
+        print("  总控自动切换下一方案（下载音频本地转写）。")
         return
     print("找到 %d 条字幕轨：" % len(tracks))
     for t in tracks[:8]:

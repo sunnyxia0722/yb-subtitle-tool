@@ -206,6 +206,7 @@ class App:
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
         self.stop_all = False         # 用户点「停止」：中止全部并行任务并清空等待项
         self.finish_reported = False  # 本轮队列完成提示只打一次
+        self.task_attempts = {}       # 每条任务依次尝试过的方案与结果，用于失败时明示「已换过方法」
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
@@ -301,7 +302,8 @@ class App:
         head = tk.Frame(p, bg=C["bg"])
         head.pack(fill="x")
         tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(head, text="一行一个链接，最多同时排 10 个；串行逐条出稿，运行中也能继续追加。结果永久保存在包内「输出」。",
+        tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 3 条并行，跑完自动补位，运行中也能继续追加。"
+                            "每条依次自动尝试「带 Cookie → 免 Cookie → 音频转写」，结果永久保存在包内「输出」。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
         # 卡片 1：批量输入 + 操作
@@ -642,7 +644,7 @@ class App:
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
-    # ---------- 队列调度（单后台线程，串行） ----------
+    # ---------- 队列调度（最多 3 条并行，补位式） ----------
     def _steps_for(self, task):
         """按平台优先级自动降级，全程不弹黑窗口、不让用户选：
         YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写；
@@ -650,7 +652,7 @@ class App:
         没配对应平台 Cookie 时跳过「有 Cookie」那一步，不浪费一次必然失败的请求。
         """
         mode = self.retry_modes.pop(task["id"], None)
-        asr_step = ("方案 3：自动下载音频并本地转写（无需手动选择）", auto.ENGINE_A, ["--asr-only"])
+        asr_step = ("方案 3：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"])
         if mode == "asr":
             return [("方案 3：音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"])]
         if mode == "free":
@@ -728,14 +730,26 @@ class App:
         env = dict(os.environ)
         env["YB_SCRIBE_NO_OPEN"] = "1"   # 禁止引擎自动弹输出文件夹，改由本页结果栏打开
         env["YB_SCRIBE_JOB_ID"] = job    # 引擎写入私有输出/临时区，完成后由总控搬到「输出」
+        link_file = auto.job_link_of(job)
+        if link_file:
+            os.makedirs(os.path.dirname(link_file), exist_ok=True)
+            with open(link_file, "w", encoding="utf-8") as f:
+                f.write(task["url"] + "\n")
+            env["YB_SCRIBE_LINK_FILE"] = link_file  # 并行时每条只读自己的链接，不串台
         steps = self._steps_for(task)
+        total = len(steps)
+        tried = []
 
         def worker():
             stopped = False
             try:
                 for idx, (label_text, script, extra) in enumerate(steps):
+                    short = label_text.split("：", 1)[0]
+                    self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, total, label_text)))
                     ok_run, result = auto.try_engine(script, label_text, extra_args=extra,
                                                      env=env, tag=str(tid))
+                    tried.append("%s %s" % (short, "成功" if ok_run else "未出稿"))
+                    self.task_attempts[tid] = list(tried)
                     if ok_run:
                         self.q.put(("task_done", tid, True, result, False))
                         return
@@ -743,8 +757,11 @@ class App:
                         stopped = True
                         break
                     if idx + 1 < len(steps):
-                        self.push_log("\n[任务#%s][自动切换] 上一步没出稿，自动尝试：%s"
-                                      "（无需手动选择；不想等可点「停止」）。\n" % (tid, steps[idx + 1][0]))
+                        self.q.put(("status", "[任务#%s] 方案 %d/%d 未出稿 → 切换方案 %d/%d：%s" %
+                                    (tid, idx + 1, total, idx + 2, total, steps[idx + 1][0])))
+                        self.push_log("\n[任务#%s][自动切换] 方案 %d/%d 未出稿 → 自动尝试方案 %d/%d：%s"
+                                      "（无需手动选择；不想等可点「停止」）。\n" %
+                                      (tid, idx + 1, total, idx + 2, total, steps[idx + 1][0]))
                 self.q.put(("task_done", tid, False, None, stopped))
             except Exception as e:
                 self.push_log("\n[任务#%s][异常] %s\n" % (tid, e))
@@ -756,6 +773,7 @@ class App:
         job = "t%d" % tid
         out = auto.last_output(job)      # 先取本任务输出，再清理，保证诊断归因不错乱
         auto.clear_job(job)
+        tried = self.task_attempts.pop(tid, [])
         task = next((t for t in self.tasks if t["id"] == tid), None)
         if task:
             if stopped:
@@ -765,11 +783,13 @@ class App:
                 task["status"] = "done"
                 task["result"] = result
                 self.set_last_result(result)
-                self.push_log("\n[完成] 第 %s 条文字稿：%s\n" % (tid, result))
+                self.push_log("\n[完成] 第 %s 条文字稿：%s（尝试过程：%s）\n" %
+                              (tid, result, " → ".join(tried) if tried else "方案 1"))
             else:
                 task["status"] = "failed"
                 hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
-                task["error"] = hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理"
+                tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
+                task["error"] = tried_txt + (hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理")
                 self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
 
         self.running = any(t["status"] == "running" for t in self.tasks)
@@ -1126,6 +1146,7 @@ class App:
             return ""
         keys = ("正在尝试：", "[自动切换]", "[队列]", "[完成]", "[未出稿]", "[队列完成]",
                 "[已停止]", "[提示]", "[检测]", "[复制]", "[Cookie]", "正在尝试客户端身份",
+                "[判断]", "路线A2", "[免 Cookie]", "[失败]",
                 ">>> 正在下载音频", "没抓到字幕", "音频已下载", "临时音频已自动清理")
         if any(k in t for k in keys):
             return t[:130]

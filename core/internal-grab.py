@@ -17,7 +17,7 @@ import subprocess
 import threading
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
-LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
+LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE") or os.path.join(BASE, "步骤1：输入链接.txt")
 # 并发时每个任务通过 YB_SCRIBE_JOB_ID 拿到私有输出与临时区，互不抢文件
 JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
 JOB_ROOT = os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID) if JOB_ID else None
@@ -953,7 +953,8 @@ def main():
             # 出口 IP 被 YouTube 判机器人时，换指纹/重导 Cookie 都无用，立即停止轮换，避免白等一分钟
             if platform == "youtube" and ("sign in to confirm" in last_out.lower()
                                           or "not a bot" in last_out.lower()):
-                print("    [判断] 当前出口 IP 被 YouTube 判为机器人，换客户端指纹无效，直接切换下一方案。")
+                print("    [判断] 当前出口 IP 被 YouTube 判为机器人，换客户端指纹无效；"
+                      "本方案结束，总控按既定顺序继续尝试下一个方案（免 Cookie / 音频转写）。")
                 break
             # 只有"视频本身硬故障"才停止轮换；被拦/格式不支持/网络抖动都换下一个指纹试。
             if platform == "youtube" and not is_hard_failure(last_out) and idx < len(clients) - 1:

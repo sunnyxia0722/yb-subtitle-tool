@@ -145,6 +145,11 @@ def job_dir_of(job_id):
     return os.path.join(BASE, "运行环境", "_tmp", "jobs", job_id) if job_id else None
 
 
+def job_link_of(job_id):
+    """并发任务私有链接文件：3 条并行时每条引擎只读自己的链接，绝不串台。"""
+    return os.path.join(BASE, "运行环境", "_tmp", "jobs", job_id + "_link.txt") if job_id else None
+
+
 def _emit_bytes(chunk, tag=""):
     """逐字节透传引擎输出；GUI 并发时走线程安全日志回调并标注任务号，避免多线程抢 sys.stdout。"""
     if _log_sink is not None:
@@ -440,6 +445,12 @@ def clear_job(job_id):
     d = job_dir_of(job_id)
     if d:
         shutil.rmtree(d, ignore_errors=True)
+    lf = job_link_of(job_id)
+    if lf and os.path.exists(lf):
+        try:
+            os.remove(lf)
+        except Exception:
+            pass
 
 
 def _diagnose_hint(platform, stage="subs", output=None):
