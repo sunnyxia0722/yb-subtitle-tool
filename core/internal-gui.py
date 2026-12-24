@@ -1025,13 +1025,21 @@ class App:
 
         def worker():
             stopped = False
+            # 只在 worker 内使用可变的 active_steps；外层 steps 保持只读，
+            # 否则 Python 会把 steps 判定为本层局部变量，入口 enumerate(steps) 直接 UnboundLocalError。
+            active_steps = list(steps)
+            active_total = len(active_steps)
+            idx = 0
             try:
-                for idx, step in enumerate(steps):
+                # 用下标遍历而不是 for enumerate：智能降级会裁掉中间方案，
+                # for 的迭代器仍指向旧列表快照，改了 active_steps 也不会真正跳过方案。
+                while idx < len(active_steps):
+                    step = active_steps[idx]
                     label_text, script, extra = step[0], step[1], step[2]
                     step_env = step[3] if len(step) > 3 else {}
                     short = label_text.split("：", 1)[0]
-                    self.q.put(("progress", tid, idx + 1, total, label_text))
-                    self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, total, label_text)))
+                    self.q.put(("progress", tid, idx + 1, active_total, label_text))
+                    self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, active_total, label_text)))
                     step_all_env = dict(env)
                     for k, v in step_env.items():
                         if v:
@@ -1053,20 +1061,23 @@ class App:
                     step_out = auto.last_output(job) or ""
                     if (idx == 0 and step_env.get("YB_SCRIBE_COOKIE_FILE") == auto.ext_cookie_file()
                             and "429" in step_out and "too many requests" in step_out.lower()):
-                        asr_idx = next((j for j, s in enumerate(steps)
+                        asr_idx = next((j for j, s in enumerate(active_steps)
                                         if "--asr-only" in (s[2] or [])), None)
                         if asr_idx is not None and asr_idx > idx + 1:
                             self.push_log(
                                 "\n[任务#%s][智能降级] 扩展登录态有效、字幕轨道已找到，但字幕下载被 YouTube 限流 429；"
                                 "跳过本地 Cookie / 免 Cookie 路线，直接走音频转写兜底。\n" % tid)
-                            steps = steps[:idx + 1] + steps[asr_idx:]
-                            total = len(steps)
-                    if idx + 1 < len(steps):
+                            active_steps = active_steps[:idx + 1] + active_steps[asr_idx:]
+                            active_total = len(active_steps)
+                    if idx + 1 < len(active_steps):
                         self.q.put(("status", "[任务#%s] 方案 %d/%d 未出稿 → 切换方案 %d/%d：%s" %
-                                    (tid, idx + 1, total, idx + 2, total, steps[idx + 1][0])))
+                                    (tid, idx + 1, active_total, idx + 2, active_total,
+                                     active_steps[idx + 1][0])))
                         self.push_log("\n[任务#%s][自动切换] 方案 %d/%d 未出稿 → 自动尝试方案 %d/%d：%s"
                                       "（无需手动选择；不想等可点「停止」）。\n" %
-                                      (tid, idx + 1, total, idx + 2, total, steps[idx + 1][0]))
+                                      (tid, idx + 1, active_total, idx + 2, active_total,
+                                       active_steps[idx + 1][0]))
+                    idx += 1
                 self.q.put(("task_done", tid, False, None, stopped))
             except Exception as e:
                 self.push_log("\n[任务#%s][异常] %s\n" % (tid, e))
