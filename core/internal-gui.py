@@ -225,6 +225,7 @@ class App:
         self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
         self.stop_all = False         # 用户点「停止」：中止全部并行任务并清空等待项
+        self.paused = False           # 用户点「暂停」：中止当前任务但保留等待项，可「继续」
         self.finish_reported = False  # 本轮队列完成提示只打一次
         self.task_attempts = {}       # 每条任务依次尝试过的方案与结果，用于失败时明示「已换过方法」
         self.task_progress = {}       # task_id -> 当前方案/开始时间/预估耗时，用于主界面一行动态进度
@@ -235,6 +236,7 @@ class App:
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
         self.available_browsers = cdp.detect_browsers()  # 本机支持一键登录的主流浏览器
+        self.window_browsers = cdp.detect_window_browsers()  # 验证窗口可选的全部浏览器
         self.default_browser = detect_default_browser()  # 系统默认浏览器（用于话术）
         self.browser_choice_var = tk.StringVar(value=load_config().get("browser_choice", "default"))
         self.browser_step_lock = threading.Lock()  # 方案 4 共用登录 profile，串行打开
@@ -360,25 +362,33 @@ class App:
         self.guide_label = label(self.status_row, "", 9, color=C["muted"])
         self.guide_label.pack(side="left", padx=10)
 
-        # 验证窗口浏览器：默认走系统默认浏览器（任意浏览器都支持），可选 Chrome / Edge 自动取稿
+        # 验证窗口浏览器：列出本机所有已装浏览器，优先推荐可自动取稿且已登录 YouTube 的
         brow = tk.Frame(inner, bg=C["card"])
         brow.pack(fill="x", pady=(8, 0))
         label(brow, "验证窗口浏览器", 9, True).pack(side="left")
-        avail_keys = [x[1] for x in self.available_browsers]
-        brow_choices = [("默认浏览器（任意）", "default")]
-        if "chrome" in avail_keys:
-            brow_choices.append(("Chrome", "chrome"))
-        if "edge" in avail_keys:
-            brow_choices.append(("Edge", "edge"))
-        self.browser_choice_map = dict((lab, k) for lab, k in brow_choices)
+        cdp_items = [x for x in self.window_browsers if x[3] == "cdp"]
+        manual_items = [x for x in self.window_browsers if x[3] != "cdp"]
+        cdp_items.sort(key=lambda x: (0 if x[4] else 1, 0 if x[1] in ("chrome", "edge") else 1))
+        brow_choices = []
+        for name, key, exe, mode, login_hint in cdp_items:
+            tag = "（%s · 自动取稿）" % login_hint if login_hint else "（自动取稿）"
+            brow_choices.append((name + tag, key))
+        for name, key, exe, mode, login_hint in manual_items:
+            brow_choices.append((name + "（仅手动验证）", key))
+        brow_choices.append(("默认浏览器（任意，仅手动验证）", "default"))
+        self.browser_choice_map = dict(brow_choices)
+        self.browser_choice_labels = dict((k, lab) for lab, k in brow_choices)
         saved_choice = load_config().get("browser_choice", "default")
-        self.browser_choice_var.set(
-            next((lab for lab, k in brow_choices if k == saved_choice), "默认浏览器（任意）"))
+        if saved_choice not in self.browser_choice_labels:
+            saved_choice = brow_choices[0][1] if brow_choices else "default"
+        self.browser_choice_var.set(self.browser_choice_labels[saved_choice])
         om = tk.OptionMenu(brow, self.browser_choice_var, *[lab for lab, _ in brow_choices],
                            command=lambda _v: self._on_browser_choice())
         om.configure(font=(FONT, 9), bg=C["card"], relief="flat", highlightthickness=0)
         om["menu"].configure(font=(FONT, 9))
         om.pack(side="left", padx=(8, 0))
+        btn(brow, "直接用浏览器验证", self.on_browser_verify_now,
+            primary=False, small=True).pack(side="left", padx=(8, 0))
         self.browser_hint = label(inner, "", 9, color=C["muted"])
         self.browser_hint.pack(anchor="w", pady=(4, 0))
         self._sync_browser_hint()
@@ -393,6 +403,8 @@ class App:
         self.btn_guide = btn(main_actions, "打开 Cookie 引导", self._show_cookie_guide)
         self.btn_cookie_goto = btn(main_actions, "Cookie 设置",
                                    lambda: self.show_page("Cookie"), primary=False)
+        self.btn_pause = btn(main_actions, "暂停", self.on_pause, primary=False)
+        self.btn_resume = btn(main_actions, "继续", self.on_resume)
         self.btn_stop = btn(main_actions, "停止", self.on_stop, primary=False)
         self.btn_stop.configure(fg=C["bad"], highlightbackground=C["bad"])
         btn(aux_actions, "清空输入", lambda: self.link_input.delete("1.0", "end"),
@@ -706,26 +718,25 @@ class App:
         self._sync_browser_hint()
 
     def _sync_browser_hint(self):
-        """按默认浏览器、本机安装情况、用户选择给出不强制、说清能力差异的提示。"""
+        """说清能力差异：只有 Chromium 系能自动取稿；登录态需在独立窗口登录一次后长期复用。"""
         if not hasattr(self, "browser_hint"):
             return
         choice = self._browser_choice_key()
-        default = self.default_browser or "默认浏览器"
-        has_cdp = [k for k in ("chrome", "edge") if k in [x[1] for x in self.available_browsers]]
-        names = " / ".join("Chrome" if k == "chrome" else "Edge" for k in has_cdp)
-        if choice in ("chrome", "edge"):
-            name = "Chrome" if choice == "chrome" else "Edge"
-            text = ("已选 %s：前三路未出稿时弹出独立小窗口，完成登录/验证后自动取稿并自动关窗；"
-                    "登录态会保留复用。" % name)
-        elif default in ("Chrome", "Edge"):
-            text = ("将用默认浏览器（%s）打开独立小窗口；完成验证后可自动取稿并自动关窗。"
-                    "也可在上方下拉切换到其它浏览器。" % default)
-        elif has_cdp:
-            text = ("当前默认浏览器是 %s：可打开小窗口手动完成验证。若想自动取字幕/音频并自动关窗，"
-                    "建议切换到 %s（上方下拉可切换，不强制）。" % (default, names))
+        meta = next((x for x in self.window_browsers if x[1] == choice), None)
+        if meta and meta[3] == "cdp":
+            name = meta[0]
+            text = ("已选 %s（自动取稿）：前三路未出稿时弹出独立小窗口，登录/验证一次后自动取稿并关窗，"
+                    "登录态长期复用。日常浏览器已登录的会话因加密与调试限制无法直接借用，首次请在此窗口登录一次。"
+                    % name)
+        elif meta:
+            text = ("已选 %s：仅打开手动验证窗口，需要你自己登录/验证并复制字幕，软件不会自动取稿或关窗。"
+                    "想自动取稿请在上方切换到标「自动取稿」的浏览器。" % meta[0])
         else:
-            text = ("当前默认浏览器是 %s：可打开小窗口手动完成验证、复制字幕。想自动出稿推荐使用 "
-                    "Chrome 或 Edge（不装也能正常使用，不影响其他方案）。" % default)
+            cdp_names = " / ".join(x[0] for x in self.window_browsers if x[3] == "cdp")
+            text = ("已选系统默认浏览器（%s）：仅打开手动验证窗口，需自行登录并复制字幕。"
+                    % (self.default_browser or "任意浏览器"))
+            if cdp_names:
+                text += "想自动取稿并自动关窗，可切换到 %s（不强制）。" % cdp_names
         self.browser_hint.configure(text=text)
 
     # ---------- 队列调度（最多 2 条并行，补位式） ----------
@@ -736,6 +747,12 @@ class App:
         没配对应平台 Cookie 时跳过「有 Cookie」那一步，不浪费一次必然失败的请求。
         方案 4 仅 YouTube 使用：前三路被风控拦下时，用真浏览器窗口让用户完成验证。
         """
+        choice = self._browser_choice_key()
+        if choice == "default" and self.default_browser in ("Chrome", "Edge"):
+            choice = self.default_browser.lower()
+        browser_args = ["--browser=%s" % choice, "--timeout=180"]
+        if task.get("browser_first"):
+            return [("方案：浏览器窗口验证取稿（直达）", auto.ENGINE_BROWSER, browser_args)]
         mode = self.retry_modes.pop(task["id"], None)
         asr_step = ("方案 3：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"])
         if mode == "asr":
@@ -755,12 +772,7 @@ class App:
                           auto.ENGINE_A, ["--no-asr"]))
         steps.append(("方案 2：免 Cookie 直取字幕（快，不下载音频）", auto.ENGINE_A2, None))
         steps.append(asr_step)
-        choice = self._browser_choice_key()
-        # 默认浏览器本身就是 Chrome/Edge 时自动升级为受控窗口，与界面话术保持一致
-        if choice == "default" and self.default_browser in ("Chrome", "Edge"):
-            choice = self.default_browser.lower()
-        steps.append(("方案 4：浏览器窗口验证取稿", auto.ENGINE_BROWSER,
-                      ["--browser=%s" % choice, "--timeout=180"]))
+        steps.append(("方案 4：浏览器窗口验证取稿", auto.ENGINE_BROWSER, browser_args))
         return steps
 
     @staticmethod
@@ -824,7 +836,7 @@ class App:
 
     def _schedule_queue(self):
         """主线程调用：补位式调度，最多同时 MAX_PARALLEL 条并行；有空位就立刻补下一条 waiting。"""
-        if self.stop_all:
+        if self.stop_all or self.paused:
             return
         running = [t for t in self.tasks if t["status"] == "running"]
         free = MAX_PARALLEL - len(running)
@@ -931,7 +943,7 @@ class App:
         if task:
             if stopped:
                 task["status"] = "canceled"
-                task["error"] = "已停止"
+                task["error"] = "已暂停" if self.paused else "已停止"
             elif ok:
                 task["status"] = "done"
                 task["result"] = result
@@ -956,6 +968,11 @@ class App:
         if not any(t["status"] == "running" for t in self.tasks):
             self.url_var.set("")
 
+        if self.paused:
+            self._refresh_queue_view()
+            self.set_mode(self.mode)
+            return
+
         if self.stop_all:
             if not self.running:
                 self.stop_all = False
@@ -974,6 +991,7 @@ class App:
         self.running = False
         auto._stop_requested = False
         self.stop_all = False
+        self.paused = False
         if self.finish_reported:
             return
         self.finish_reported = True
@@ -1097,8 +1115,52 @@ class App:
             return
         self._schedule_queue()
 
+    def on_pause(self):
+        """暂停：中止当前正在跑的方案，但保留等待项，点「继续」接着跑。"""
+        if not (self.running or self.queue_running):
+            return
+        self.paused = True
+        auto.stop()
+        left = sum(1 for t in self.tasks if t["status"] == "waiting")
+        self.push_log("\n[已暂停] 正在中止当前方案，剩余 %d 条已保留；点「继续」恢复队列。\n" % left)
+        self._refresh_queue_view()
+        self.set_mode(self.mode)
+
+    def on_resume(self):
+        """继续：从暂停处恢复补位调度。"""
+        if not self.paused:
+            return
+        self.paused = False
+        self.stop_all = False
+        self.finish_reported = False
+        self.push_log("\n[已继续] 队列恢复运行。\n")
+        self.set_mode(self.mode)
+        self._schedule_queue()
+
+    def on_browser_verify_now(self):
+        """一键直达浏览器验证窗口：瞬间弹窗，不等前三路跑完。"""
+        if self.running or self.queue_running or self.paused:
+            messagebox.showinfo("队列运行中", "请先点「暂停」或「停止」，再使用「直接用浏览器验证」。")
+            return
+        pending = self.link_input.get("1.0", "end").strip()
+        if pending:
+            self.add_links_from_text(self.link_input.get("1.0", "end"))
+        target = next((t for t in self.tasks if t["status"] == "waiting"
+                       and t["plat"] == "youtube"), None)
+        if not target:
+            target = next((t for t in self.tasks if t["status"] == "waiting"), None)
+        if not target:
+            messagebox.showwarning("队列为空", "请先在上方粘贴一个 YouTube 链接，再点「直接用浏览器验证」。")
+            return
+        target["browser_first"] = True
+        self.finish_reported = False
+        self.push_log("\n[浏览器验证] 跳过前三路，直接打开验证窗口处理第 %s 条：%s\n" %
+                      (target["id"], target["url"]))
+        self._schedule_queue()
+
     def on_stop(self):
         """停止全部并行任务，并把剩余等待项标为已停止。"""
+        self.paused = False
         self.stop_all = True
         auto.stop()
         for t in self.tasks:
@@ -1209,15 +1271,20 @@ class App:
     # ---------- 状态徽章 ----------
     def set_mode(self, mode, guide=""):
         self.mode = mode
-        for b in (self.btn_start, self.btn_guide, self.btn_cookie_goto, self.btn_stop):
+        for b in (self.btn_start, self.btn_guide, self.btn_cookie_goto,
+                  self.btn_pause, self.btn_resume, self.btn_stop):
             b.pack_forget()
         if self.cookie_gate:
             self.btn_guide.pack(side="left")
             self.btn_start.configure(text="已配好 Cookie，继续队列")
             self.btn_start.pack(side="left", padx=(8, 0))
             self.btn_cookie_goto.pack(side="left", padx=(8, 0))
+        elif self.paused:
+            self.btn_resume.pack(side="left")
+            self.btn_stop.pack(side="left", padx=(8, 0))
         elif self.running or self.queue_running:
-            self.btn_stop.pack(side="left")
+            self.btn_pause.pack(side="left")
+            self.btn_stop.pack(side="left", padx=(8, 0))
             self.btn_start.configure(text="开始队列")
         else:
             self.btn_start.configure(text="开始队列")

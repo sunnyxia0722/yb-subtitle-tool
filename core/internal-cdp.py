@@ -49,14 +49,167 @@ BROWSERS = {
         os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
                      "Microsoft", "Edge", "Application", "msedge.exe"),
     ],
+    "qqbrowser": [
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                     "Tencent", "QQBrowser", "QQBrowser.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     "Tencent", "QQBrowser", "QQBrowser.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "Tencent", "QQBrowser", "QQBrowser.exe"),
+    ],
+    "360chrome": [
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                     "360Chrome", "Chrome", "Application", "360chrome.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     "360Chrome", "Chrome", "Application", "360chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "360Chrome", "Chrome", "Application", "360chrome.exe"),
+    ],
+    "brave": [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+    ],
+    "opera": [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     "Opera", "launcher.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "Programs", "Opera", "launcher.exe"),
+    ],
+    "vivaldi": [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     "Vivaldi", "Application", "vivaldi.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "Vivaldi", "Application", "vivaldi.exe"),
+    ],
+    "firefox": [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                     "Mozilla Firefox", "firefox.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                     "Mozilla Firefox", "firefox.exe"),
+    ],
+}
+
+# 验证窗口可选浏览器：Chromium 系共用 CDP 可自动取稿，其余仅手动开窗
+WINDOW_BROWSERS = (
+    ("Chrome", "chrome", "cdp"),
+    ("Edge", "edge", "cdp"),
+    ("QQ 浏览器", "qqbrowser", "cdp"),
+    ("360 极速浏览器", "360chrome", "cdp"),
+    ("Brave", "brave", "cdp"),
+    ("Opera", "opera", "cdp"),
+    ("Vivaldi", "vivaldi", "cdp"),
+    ("Firefox", "firefox", "manual"),
+)
+CDP_KEYS = tuple(k for _, k, m in WINDOW_BROWSERS if m == "cdp")
+
+_PROFILE_ROOTS = {
+    "chrome": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "User Data"),),
+    "edge": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "Edge", "User Data"),),
+    "qqbrowser": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Tencent", "QQBrowser", "User Data"),
+                  os.path.join(os.environ.get("APPDATA", ""), "Tencent", "QQBrowser", "User Data")),
+    "360chrome": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "360Chrome", "Chrome", "User Data"),),
+    "brave": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "BraveSoftware", "Brave-Browser", "User Data"),),
+    "opera": (os.path.join(os.environ.get("APPDATA", ""), "Opera Software", "Opera Stable"),),
+    "vivaldi": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Vivaldi", "User Data"),),
+    "firefox": (os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles"),),
 }
 
 
+_KEY_EXES = {
+    "chrome": ("chrome.exe",),
+    "edge": ("msedge.exe",),
+    "qqbrowser": ("qqbrowser.exe",),
+    "360chrome": ("360chrome.exe",),
+    "brave": ("brave.exe",),
+    "opera": ("opera.exe", "launcher.exe"),
+    "vivaldi": ("vivaldi.exe",),
+    "firefox": ("firefox.exe",),
+}
+
+
+_NAME_KEYWORDS = {
+    "chrome": ("google chrome",),
+    "edge": ("microsoft edge",),
+    "qqbrowser": ("qq浏览器", "qqbrowser"),
+    "360chrome": ("360极速", "360chrome"),
+    "brave": ("brave",),
+    "opera": ("opera",),
+    "vivaldi": ("vivaldi",),
+    "firefox": ("mozilla firefox", "firefox"),
+}
+
+
+def _app_paths():
+    """从注册表 App Paths / Uninstall 补充探测装在 D 盘等非标准位置的浏览器。"""
+    import re
+    import winreg
+    out = {}
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            key = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths")
+            for i in range(winreg.QueryInfoKey(key)[0]):
+                sub = winreg.EnumKey(key, i).lower()
+                try:
+                    sk = winreg.OpenKey(key, sub)
+                    val, _ = winreg.QueryValueEx(sk, "")
+                    if val and os.path.isfile(str(val)):
+                        out.setdefault(sub, str(val))
+                    else:
+                        alt, _ = winreg.QueryValueEx(sk, "path")
+                        if alt and sub.endswith(".exe"):
+                            cand = os.path.join(str(alt), sub)
+                            if os.path.isfile(cand):
+                                out.setdefault(sub, cand)
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    # Uninstall 键里有安装目录（DisplayIcon / UninstallString / InstallLocation）
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            key = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
+        except Exception:
+            continue
+        for i in range(winreg.QueryInfoKey(key)[0]):
+            try:
+                sk = winreg.OpenKey(key, winreg.EnumKey(key, i))
+                vals = {}
+                for j in range(winreg.QueryInfoKey(sk)[1]):
+                    vn, vv, _ = winreg.EnumValue(sk, j)
+                    if vn in ("DisplayName", "DisplayIcon", "UninstallString", "InstallLocation"):
+                        vals[vn] = str(vv)
+            except Exception:
+                continue
+            disp = vals.get("DisplayName", "").lower()
+            hit = next((bkey for bkey, kws in _NAME_KEYWORDS.items()
+                        if any(kw in disp for kw in kws)), None)
+            if not hit:
+                continue
+            raw = vals.get("InstallLocation") or vals.get("DisplayIcon") or vals.get("UninstallString") or ""
+            m = re.search(r'[A-Za-z]:\\[^"\r\n]+?\.(?:exe|ico)', raw)
+            if not m:
+                continue
+            folder = os.path.dirname(m.group(0))
+            for exe_name in _KEY_EXES.get(hit, ()):
+                cand = os.path.join(folder, exe_name)
+                if os.path.isfile(cand):
+                    out.setdefault(exe_name, cand)
+                    break
+    return out
+
+
 def find_browser(key):
-    """返回浏览器 exe 路径，找不到返回 None。"""
+    """返回浏览器 exe 路径，找不到返回 None；先查常见路径，再查注册表 App Paths。"""
     for p in BROWSERS.get(key, ()):
         if p and os.path.isfile(p):
             return p
+    paths = _app_paths()
+    for exe_name in _KEY_EXES.get(key, ()):
+        if exe_name in paths:
+            return paths[exe_name]
     return None
 
 
@@ -70,6 +223,64 @@ def detect_browsers():
         exe = find_browser(key)
         if exe:
             out.append((name, key, exe))
+    return out
+
+
+def youtube_login_hint(key):
+    """只读探测该浏览器默认 profile 是否存有 YouTube 登录态 Cookie 名称。
+
+    不解密 Cookie 值、不导出、不碰加密层；仅读元数据用于界面标注「已登录 YouTube」。
+    浏览器正在运行导致数据库被锁时返回空字符串（不猜测）。
+    """
+    import glob
+    import shutil
+    import sqlite3
+    roots = _PROFILE_ROOTS.get(key, ())
+    if not roots:
+        return ""
+    dbs = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        if key == "firefox":
+            dbs.extend(glob.glob(os.path.join(root, "*", "cookies.sqlite")))
+        else:
+            dbs.extend(glob.glob(os.path.join(root, "*", "Network", "Cookies")))
+            dbs.extend(glob.glob(os.path.join(root, "*", "Cookies")))
+    if not dbs:
+        return ""
+    tmp = os.path.join(os.environ.get("TEMP", "."), "yb_probe_cookies.db")
+    for db in dbs[:3]:
+        try:
+            shutil.copyfile(db, tmp)
+            con = sqlite3.connect(tmp)
+            try:
+                names = set(r[0] for r in con.execute(
+                    "SELECT DISTINCT name FROM cookies WHERE host_key LIKE '%youtube.com%'"))
+            finally:
+                con.close()
+            if names & set(MODERN_KEYS) or "SID" in names:
+                return "已登录 YouTube"
+        except Exception:
+            continue
+        finally:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    return ""
+
+
+def detect_window_browsers():
+    """探测本机已安装的所有验证窗口浏览器。
+
+    返回 [(显示名, key, exe, mode, login_hint), ...]；mode 为 cdp（可自动取稿）或 manual。
+    """
+    out = []
+    for name, key, mode in WINDOW_BROWSERS:
+        exe = find_browser(key)
+        if exe:
+            out.append((name, key, exe, mode, youtube_login_hint(key)))
     return out
 
 

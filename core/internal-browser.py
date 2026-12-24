@@ -185,18 +185,22 @@ def try_from_player(data, url, vid, proxy):
         return False
 
 
-def run_default_browser(url, vid):
-    """默认浏览器模式：支持所有浏览器，只打开窗口，不自动取稿、不关窗。"""
+def run_default_browser(url, vid, exe=None, name=None):
+    """手动窗口模式：支持所有浏览器，只打开窗口，不自动取稿、不关窗。"""
     print("=" * 56)
-    print("[浏览器手动窗口] 正在用系统默认浏览器打开视频 ...")
+    print("[浏览器手动窗口] 正在用%s打开视频 ..." % (name or "系统默认浏览器"))
     print("=" * 56)
     try:
-        webbrowser.open(url)
+        if exe:
+            import subprocess
+            subprocess.Popen([exe, url], cwd=os.path.dirname(exe))
+        else:
+            webbrowser.open(url)
     except Exception as e:
         print("[浏览器手动窗口] 打开失败：%s" % str(e)[:120])
         return False
-    print("已打开默认浏览器窗口。这一档支持任意浏览器，但需要你手动完成登录/验证，")
-    print("并手动复制字幕文字；想自动取稿并自动关窗，可在「抓字幕」页切换到 Chrome / Edge。")
+    print("已打开浏览器窗口。这一档需要你手动完成登录/验证，并手动复制字幕文字；")
+    print("想自动取稿并自动关窗，可在「抓字幕」页切换到 Chrome / Edge 等 Chromium 系浏览器。")
     return False
 
 
@@ -274,10 +278,14 @@ def main():
     timeout = int(arg_value("--timeout=") or "180")
     proxy = cdp.resolve_proxy()
 
-    if browser_key in ("chrome", "edge"):
+    if browser_key == "default":
+        ok = run_default_browser(url, vid)
+    elif browser_key in cdp.CDP_KEYS:
         ok = run_cdp_browser(url, vid, browser_key, proxy, timeout)
     else:
-        ok = run_default_browser(url, vid)
+        exe = cdp.find_browser(browser_key)
+        name = next((n for n, k, _ in cdp.WINDOW_BROWSERS if k == browser_key), browser_key)
+        ok = run_default_browser(url, vid, exe=exe, name=name)
     if not ok:
         sys.exit(1)
 
