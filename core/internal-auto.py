@@ -48,23 +48,45 @@ def stop():
             pass
 
 
+def clean_url(url):
+    """清洗追踪参数，YouTube 只保留 v（去掉 &list=RD... 电台播放列表，避免 yt-dlp 逐页枚举上百条）。"""
+    if not url:
+        return url
+    s = str(url).strip()
+    try:
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(s)
+        if not parts.scheme or not parts.netloc:
+            return s
+        host = parts.netloc.lower()
+        keep = {}
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if ("bilibili.com" in host or "b23.tv" in host) and k == "p":
+                keep[k] = v
+            elif ("youtube.com" in host or "youtu.be" in host) and k == "v":
+                keep[k] = v
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(keep), ""))
+    except Exception:
+        return s
+
+
 def read_link():
-    """只读第一行有效链接，兼容带引号和 BOM。"""
+    """只读第一行有效链接，兼容带引号和 BOM，顺手清洗追踪参数。"""
     try:
         with open(LINK_FILE, "r", encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 line = line.strip().strip('"').strip("'").strip()
                 if line and not line.startswith("#") and ("://" in line or "youtu.be" in line):
-                    return line
+                    return clean_url(line)
     except Exception:
         pass
     return ""
 
 
 def write_link(url):
-    """供 GUI 写入链接，保持「步骤1：输入链接.txt」作为唯一输入源。"""
+    """供 GUI 写入链接，保持「步骤1：输入链接.txt」作为唯一输入源（写干净链接）。"""
     with open(LINK_FILE, "w", encoding="utf-8") as f:
-        f.write(url.strip() + "\n")
+        f.write(clean_url(url) + "\n")
 
 
 def platform_of(url):

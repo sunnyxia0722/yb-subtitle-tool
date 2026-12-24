@@ -68,6 +68,9 @@ VAD_REPO = "onnx-community/silero-vad"
 # 反爬对抗：YouTube 客户端指纹轮换。一个身份被拒就换下一个，不靠干等。
 # None = 默认 web（字幕最全）；后面依次是移动端/浏览器/安卓/电视端的不同 API 指纹。
 PLAYER_CLIENTS = [None, "web_safari", "mweb", "android", "tv"]
+# 网络硬超时：yt-dlp 默认不设 socket-timeout，代理卡住时会无限等待，
+# 导致界面一直停在「正在尝试」、永远走不到下一条路线。统一加上限。
+NET_ARGS = ["--no-playlist", "--socket-timeout", "12", "--retries", "0", "--fragment-retries", "1"]
 
 # 绿色版：JS 运行时只用包内自带的 node.exe，绝不探测/依赖用户电脑装没装。
 # yt-dlp 解 YouTube 新版播放器的 JS challenge 必需它，否则报 "The page needs to be reloaded"。
@@ -174,8 +177,9 @@ def check_cookie(path, platform="bilibili"):
 
 def clean_url(url):
     """去掉链接末尾的追踪参数（vd_source/spm_id_from/trackid/si/t 等），
-    只留能打开视频的干净链接。保留有用的：B站 p（分P）、YouTube v/list。
-    抓取和写入都用这个干净链接，不影响视频定位，也不会泄露来源/设备标识。"""
+    只留能打开视频的干净链接。保留有用的：B站 p（分P）、YouTube v。
+    注意：YouTube 的 &list=RD... 是「自动混播/电台」播放列表，必须去掉，
+    否则 yt-dlp 会先逐页枚举整个列表（上百条、每页 sleep 1s），一直卡不到视频本身。"""
     if not url:
         return url
     s = str(url).strip()
@@ -189,7 +193,7 @@ def clean_url(url):
         for k, v in parse_qsl(parts.query, keep_blank_values=True):
             if ("bilibili.com" in host or "b23.tv" in host) and k == "p":
                 keep[k] = v
-            elif ("youtube.com" in host or "youtu.be" in host) and k in ("v", "list"):
+            elif ("youtube.com" in host or "youtu.be" in host) and k == "v":
                 keep[k] = v
         return urlunsplit((parts.scheme, parts.netloc, parts.path,
                            urlencode(keep), ""))  # fragment(#...)也去掉
@@ -247,7 +251,7 @@ def fetch_title(url, common):
     """抓字幕时用同一次 yt-dlp 请求顺带拿标题（--print），失败返回空串。
     这里只是锦上添花：拿不到就由调用方回退到视频ID，绝不影响出稿。"""
     try:
-        cmd = [PY, "-m", "yt_dlp", "--print", "%(title)s",
+        cmd = [PY, "-m", "yt_dlp"] + NET_ARGS + ["--print", "%(title)s",
                "--skip-download", "--no-warnings", "--sleep-requests", "1"]
         jsa = js_runtime_arg()
         if jsa:
@@ -350,7 +354,7 @@ def is_hard_failure(out):
 
 def build_sub_cmd(url, common, client):
     """构造抓字幕命令。client 为 None 时用默认 web 指纹，否则切换 YouTube 客户端指纹。"""
-    cmd = [PY, "-m", "yt_dlp"] + list(common)
+    cmd = [PY, "-m", "yt_dlp"] + NET_ARGS + list(common)
     # 包内 JS 运行时解新版播放器的 challenge（关键：否则报 page needs to be reloaded）
     jsa = js_runtime_arg()
     if jsa:
@@ -367,8 +371,15 @@ def run(cmd):
     print("\n>>> 正在请求，请稍候 ...")
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
-    r = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", env=env)
+    try:
+        r = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", env=env, timeout=30)
+    except subprocess.TimeoutExpired:
+        class _TimeoutResult:
+            stdout = ""
+            stderr = "ERROR: 单次字幕请求超过 30 秒（网络或代理卡住），自动换下一种方案。"
+        r = _TimeoutResult()
+        print("    " + r.stderr)
     # yt-dlp 的"无字幕/限流/区域限制"等关键信息可能在 stdout 也可能在 stderr，合并保留
     r.all_output = (r.stdout or "") + "\n" + (r.stderr or "")
     return r
@@ -510,7 +521,7 @@ def write_success_log(url, platform, vid, n, via_asr=False):
 def download_audio(url, common, stem):
     """下载原始音频流（bestaudio，免 ffmpeg）到临时区，与文字稿同名。
     返回 (路径, yt-dlp完整输出)：路径 None=失败，输出用于失败时诊断具体原因。音频用完即删。"""
-    cmd = [PY, "-m", "yt_dlp", "-f", "bestaudio/best"] + common
+    cmd = [PY, "-m", "yt_dlp"] + NET_ARGS + ["-f", "bestaudio/best"] + common
     jsa = js_runtime_arg()
     if jsa:
         cmd += ["--js-runtimes", jsa]
@@ -889,6 +900,8 @@ def main():
         clients = PLAYER_CLIENTS if platform == "youtube" else [None]
         for idx, client in enumerate(clients):
             clean_tmp()
+            print("    正在尝试客户端身份 %d/%d（%s）..." %
+                  (idx + 1, len(clients), client or "默认 web"))
             cmd = build_sub_cmd(url, common, client)
             r = run(cmd)
             last_out = r.all_output

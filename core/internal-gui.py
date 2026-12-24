@@ -392,22 +392,22 @@ class App:
                  bg=C["card"], fg=C["muted"], anchor="w", justify="left",
                  wraplength=780).pack(anchor="w", pady=(8, 0))
 
-        # 卡片 4：实时日志
+        # 卡片 4：当前进度（主界面只保留一行状态，详细日志按需在独立窗口打开）
         log_card = Card(p)
         self.log_card = log_card
-        log_card.pack_card(fill="both", expand=True)
-        linner = tk.Frame(log_card, padx=18, pady=14)
-        linner.pack(fill="both", expand=True)
-        tk.Label(linner, text="运行日志", font=(FONT, 10, "bold"), bg=C["card"], fg=C["text"]).pack(anchor="w", pady=(0, 8))
-        lf2 = tk.Frame(linner, bg=C["log_bg"])
-        lf2.pack(fill="both", expand=True)
-        self.log = tk.Text(lf2, height=6, bg=C["log_bg"], fg=C["log_fg"], font=("Consolas", 9),
-                           relief="flat", bd=0, wrap="word", state="disabled",
-                           insertbackground=C["log_fg"])
-        sb2 = tk.Scrollbar(lf2, command=self.log.yview, width=10)
-        self.log.configure(yscrollcommand=sb2.set)
-        sb2.pack(side="right", fill="y")
-        self.log.pack(side="left", fill="both", expand=True, padx=10, pady=8)
+        log_card.pack_card(fill="x", pady=(0, 12))
+        linner = tk.Frame(log_card, padx=18, pady=12)
+        linner.pack(fill="x")
+        lhead = tk.Frame(linner, bg=C["card"])
+        lhead.pack(fill="x")
+        tk.Label(lhead, text="当前进度", font=(FONT, 10, "bold"),
+                 bg=C["card"], fg=C["text"]).pack(side="left")
+        btn(lhead, "详细日志", self._toggle_log_window, primary=False, small=True).pack(side="right")
+        self.status_var = tk.StringVar(value="就绪：一行一个链接，点「开始队列」批量出稿")
+        tk.Label(linner, textvariable=self.status_var, font=(FONT, 9),
+                 bg=C["card"], fg=C["muted"], anchor="w", justify="left",
+                 wraplength=780).pack(anchor="w", pady=(8, 0))
+        self._init_log_window()
         self.push_log("欢迎使用 YB Scribe。一行一个链接，点「开始队列」批量出稿；运行中也可继续添加链接。\n")
 
     # ---------- 队列数据与视图 ----------
@@ -442,7 +442,7 @@ class App:
             if not ln or ln.startswith("#"):
                 continue
             for u in re.split(r"[\s,，;；]+", ln):
-                u = u.strip().strip('"').strip("'").strip()
+                u = auto.clean_url(u.strip().strip('"').strip("'").strip())
                 if u:
                     urls.append(u)
         if not urls:
@@ -1024,12 +1024,72 @@ class App:
             guide = "%s（%s）· 可批量加入 YouTube / B站链接" % (name, mtime)
         self.set_mode("has_cookie" if ok else "no_cookie", guide)
 
+    def _init_log_window(self):
+        """详细日志放进独立窗口，主界面只留一行「当前进度」，不再被大黑框挤占。"""
+        win = tk.Toplevel(self.root)
+        win.title("YB Scribe · 详细运行日志")
+        win.geometry("820x460")
+        win.minsize(560, 320)
+        win.configure(bg=C["bg"])
+        win.withdraw()
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
+        self.log_win = win
+        outer = tk.Frame(win, bg=C["bg"], padx=14, pady=12)
+        outer.pack(fill="both", expand=True)
+        bar = tk.Frame(outer, bg=C["bg"])
+        bar.pack(fill="x", pady=(0, 8))
+        tk.Label(bar, text="详细运行日志（排查问题时可全选复制）", font=(FONT, 10, "bold"),
+                 bg=C["bg"], fg=C["text"]).pack(side="left")
+        btn(bar, "清空", self._clear_log, primary=False, small=True).pack(side="right")
+        lf2 = tk.Frame(outer, bg=C["log_bg"])
+        lf2.pack(fill="both", expand=True)
+        self.log = tk.Text(lf2, height=18, bg=C["log_bg"], fg=C["log_fg"], font=("Consolas", 9),
+                           relief="flat", bd=0, wrap="word", state="disabled",
+                           insertbackground=C["log_fg"])
+        sb2 = tk.Scrollbar(lf2, command=self.log.yview, width=10)
+        self.log.configure(yscrollcommand=sb2.set)
+        sb2.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True, padx=10, pady=8)
+
+    def _toggle_log_window(self):
+        if self.log_win is None:
+            return
+        if self.log_win.state() == "withdrawn":
+            self.log_win.deiconify()
+        self.log_win.lift()
+
+    def _clear_log(self):
+        try:
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _status_from_log(s):
+        """从原始输出里挑出一句人话进度，避免把 yt-dlp 的杂乱输出直接铺在主界面。"""
+        t = " ".join(s.split())
+        if not t:
+            return ""
+        keys = ("正在尝试：", "[自动切换]", "[队列]", "[完成]", "[未出稿]", "[队列完成]",
+                "[已停止]", "[提示]", "[检测]", "[复制]", "[Cookie]", "正在尝试客户端身份",
+                ">>> 正在下载音频", "没抓到字幕", "音频已下载", "临时音频已自动清理")
+        if any(k in t for k in keys):
+            return t[:130]
+        if "%" in t and any(k in t for k in ("下载", "ETA", "at ")):
+            return "音频下载中 " + t[:110]
+        return ""
+
     def push_log(self, s):
         s = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
         if "\r" in s:
             s = s.split("\r")[-1]
         if s:
             self.q.put(("log", s))
+            status = self._status_from_log(s)
+            if status:
+                self.q.put(("status", status))
 
     def _poll(self):
         """主线程定时消费队列，保证所有 tkinter 操作都在主线程。"""
@@ -1038,6 +1098,8 @@ class App:
                 item = self.q.get_nowait()
                 if item[0] == "log":
                     self._append_log(item[1])
+                elif item[0] == "status":
+                    self.status_var.set(item[1])
                 elif item[0] == "task_done":
                     self.on_task_done(item[1], item[2], item[3], item[4])
                 elif item[0] == "ytdlp_done":
@@ -1080,6 +1142,18 @@ class App:
             self.log.insert("end", s)
             self.log.see("end")
             self.log.configure(state="disabled")
+        except Exception:
+            pass
+        # 同时落盘一份，排查问题时可在「日志」文件夹直接查看，不占主界面空间
+        try:
+            log_dir = os.path.join(BASE, "日志")
+            os.makedirs(log_dir, exist_ok=True)
+            path = os.path.join(log_dir, "运行日志.txt")
+            if os.path.isfile(path) and os.path.getsize(path) > 400 * 1024:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("（日志超过 400KB，已自动从头开始）\n")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(s)
         except Exception:
             pass
 

@@ -110,7 +110,7 @@ def request_text(opener, url, retries=6):
 
 def clean_url(url):
     """去掉链接末尾的追踪参数（vd_source/spm_id_from/trackid/si/t 等），
-    只留能打开视频的干净链接。保留有用的：B站 p（分P）、YouTube v/list。
+    只留能打开视频的干净链接。保留有用的：B站 p（分P）、YouTube v（去掉 list 电台列表）。
     抓取和写入都用这个干净链接，不影响视频定位，也不泄露来源/设备标识。"""
     if not url:
         return url
@@ -125,7 +125,7 @@ def clean_url(url):
         for k, v in parse_qsl(parts.query, keep_blank_values=True):
             if ("bilibili.com" in host or "b23.tv" in host) and k == "p":
                 keep[k] = v
-            elif ("youtube.com" in host or "youtu.be" in host) and k in ("v", "list"):
+            elif ("youtube.com" in host or "youtu.be" in host) and k == "v":
                 keep[k] = v
         return urlunsplit((parts.scheme, parts.netloc, parts.path,
                            urlencode(keep), ""))  # fragment(#...)也去掉
