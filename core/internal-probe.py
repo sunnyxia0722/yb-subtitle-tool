@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""YouTube 出口快速自检：几秒判定当前代理出口是否被判机器人。
+
+用途：软件启动时后台跑一次，队列开始时按需刷新；若已判定被拦，
+则跳过必然失败的 yt-dlp 直抓方案，直接走浏览器验证窗口，省时间。
+
+只发一次轻量 Innertube player 请求，不重试、不下载、不读 Cookie。
+"""
+import importlib.util
+import json
+import os
+import urllib.request
+
+CORE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(CORE, filename))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+innertube = _load("yb_innertube_probe", "internal-innertube.py")
+
+# 长期稳定的公开视频，仅用于判定出口信誉，与用户要抓的视频无关
+TEST_VIDEO_ID = "jNQXAC9IVRw"
+TIMEOUT = 8
+
+
+def probe(timeout=TIMEOUT):
+    """返回 dict：level ∈ ok / bot / warn / offline，reason、proxy。"""
+    proxy = innertube.detect_proxy()
+    opener = innertube.make_opener(proxy)
+    payload = json.dumps({
+        "context": {"client": innertube.CLIENT},
+        "videoId": TEST_VIDEO_ID,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/player?key=" + innertube.API_KEY,
+        data=payload,
+        headers={**innertube.UA, "Content-Type": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+    except Exception as e:
+        return {"level": "offline", "reason": "连不上 YouTube（%s）" % type(e).__name__,
+                "proxy": proxy}
+
+    ps = data.get("playabilityStatus") or {}
+    status = ps.get("status") or ""
+    reason = (ps.get("reason") or "").strip()
+    if status == "OK":
+        return {"level": "ok", "reason": "出口正常", "proxy": proxy}
+    low = (status + " " + reason).lower()
+    if status == "LOGIN_REQUIRED" or "not a bot" in low or "机器人" in reason or "登录" in reason:
+        return {"level": "bot",
+                "reason": reason or "YouTube 判定当前出口为机器人",
+                "proxy": proxy}
+    return {"level": "warn",
+            "reason": (status + " | " + reason).strip(" |") or "出口状态未知",
+            "proxy": proxy}

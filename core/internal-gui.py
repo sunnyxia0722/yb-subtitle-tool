@@ -37,6 +37,11 @@ _spec_cdp = importlib.util.spec_from_file_location("yb_cdp", os.path.join(CORE, 
 cdp = importlib.util.module_from_spec(_spec_cdp)
 _spec_cdp.loader.exec_module(cdp)
 
+# YouTube 出口快速自检（启动时后台判定代理出口是否被判机器人）
+_spec_probe = importlib.util.spec_from_file_location("yb_probe", os.path.join(CORE, "internal-probe.py"))
+probe = importlib.util.module_from_spec(_spec_probe)
+_spec_probe.loader.exec_module(probe)
+
 # 外部歌词对齐入口（集中配置，失效时改一行）
 LYRIC_LINKS = [
     ("Lyrics Aligner", "主推 · 有 GitHub 源 · 浏览器本地跑不上传 · 需代理",
@@ -226,6 +231,8 @@ class App:
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
         self.stop_all = False         # 用户点「停止」：中止全部并行任务并清空等待项
         self.paused = False           # 用户点「暂停」：中止当前任务但保留等待项，可「继续」
+        self.proxy_probe = {"level": "checking", "reason": "检测中…", "proxy": ""}
+        self.proxy_probe_ts = 0.0     # 上次出口自检时间，超过 2 分钟在队列启动时刷新
         self.finish_reported = False  # 本轮队列完成提示只打一次
         self.task_attempts = {}       # 每条任务依次尝试过的方案与结果，用于失败时明示「已换过方法」
         self.task_progress = {}       # task_id -> 当前方案/开始时间/预估耗时，用于主界面一行动态进度
@@ -267,6 +274,7 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         auto.set_log_sink(self.push_log)   # 并发线程统一走线程安全日志队列
         self.root.after(80, self._poll)
+        self._start_proxy_probe()          # 打开软件即后台自检出口，不阻塞界面
 
     # ---------- 主框架 ----------
     def _build_shell(self):
@@ -332,7 +340,7 @@ class App:
         head.pack(fill="x")
         tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
         tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 2 条并行，跑完自动补位，运行中也能继续追加。"
-                            "每条依次自动尝试「带 Cookie → 免 Cookie → 音频转写 → 浏览器验证取稿」，结果永久保存在包内「输出」。",
+                            "每条依次自动尝试「带 Cookie → 免 Cookie → 浏览器验证 → 音频转写」，打开即自检出口；被拦时自动跳过直抓，结果永久保存在包内「输出」。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
         # 卡片 1：批量输入 + 操作
@@ -361,6 +369,9 @@ class App:
         self.cookie_badge.pack(side="left")
         self.guide_label = label(self.status_row, "", 9, color=C["muted"])
         self.guide_label.pack(side="left", padx=10)
+        self.probe_label = tk.Label(self.status_row, text="● 出口自检中…", font=(FONT, 9),
+                                    bg=C["card"], fg=C["muted"], anchor="e")
+        self.probe_label.pack(side="right")
 
         # 验证窗口浏览器：列出本机所有已装浏览器，优先推荐可自动取稿且已登录 YouTube 的
         brow = tk.Frame(inner, bg=C["card"])
@@ -605,8 +616,12 @@ class App:
                      fg=C["ok"] if t["status"] == "done" else C["bad"],
                      anchor="w").pack(anchor="w")
         bgc, fgc = self._status_colors(t["status"])
-        tk.Label(row, text=self._status_text(t["status"]), font=(FONT, 8, "bold"),
-                 bg=bgc, fg=fgc, padx=7, pady=2, width=7).pack(side="left", padx=(4, 6))
+        st_lbl = tk.Label(row, text=self._status_text(t["status"]), font=(FONT, 8, "bold"),
+                          bg=bgc, fg=fgc, padx=7, pady=2, width=7)
+        if t["status"] == "running":
+            st_lbl.configure(cursor="hand2")
+            st_lbl.bind("<Button-1>", lambda _e: self.on_pause())
+        st_lbl.pack(side="left", padx=(4, 6))
 
         ops = tk.Frame(row, bg=bg)
         ops.pack(side="right", padx=(0, 6))
@@ -634,6 +649,8 @@ class App:
                     primary=False, small=True).pack(side="left", padx=1)
             btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
                 primary=False, small=True).pack(side="left", padx=1)
+        elif st == "running":
+            btn(ops, "暂停", self.on_pause, primary=False, small=True).pack(side="left", padx=1)
         elif st == "canceled":
             btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
                 primary=False, small=True).pack(side="left", padx=1)
@@ -707,6 +724,30 @@ class App:
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
+    # ---------- 启动时后台出口自检 ----------
+    def _start_proxy_probe(self):
+        """后台线程做一次轻量出口自检，不阻塞界面；结果经队列回主线程。"""
+        def worker():
+            try:
+                res = probe.probe()
+            except Exception as e:
+                res = {"level": "offline", "reason": str(e)[:80], "proxy": ""}
+            self.q.put(("probe", res))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_probe_result(self, res):
+        self.proxy_probe = res or {"level": "offline", "reason": "检测失败", "proxy": ""}
+        self.proxy_probe_ts = time.time()
+        level = self.proxy_probe["level"]
+        reason = self.proxy_probe.get("reason") or ""
+        if level == "ok":
+            text, color = "● 出口自检：正常", C["ok"]
+        elif level == "bot":
+            text, color = "● 出口被判机器人 · 已跳过直抓，优先浏览器验证", C["bad"]
+        else:
+            text, color = "● 出口自检：%s" % reason[:28], C["warn"]
+        self.probe_label.configure(text=text, fg=color)
+
     # ---------- 验证窗口浏览器选择 ----------
     def _browser_choice_key(self):
         return getattr(self, "browser_choice_map", {}).get(self.browser_choice_var.get(), "default")
@@ -742,7 +783,8 @@ class App:
     # ---------- 队列调度（最多 2 条并行，补位式） ----------
     def _steps_for(self, task):
         """按平台优先级自动降级，全程不弹黑窗口、不让用户选：
-        YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写 → 浏览器窗口验证取稿；
+        YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 浏览器窗口验证取稿 → 自动下载音频转写；
+        若启动自检已判定出口被判机器人，则跳过前两步直奔浏览器验证，省去必然失败的请求；
         B站：免 Cookie 直取 → 有 Cookie 直抓 → 自动下载音频转写。
         没配对应平台 Cookie 时跳过「有 Cookie」那一步，不浪费一次必然失败的请求。
         方案 4 仅 YouTube 使用：前三路被风控拦下时，用真浏览器窗口让用户完成验证。
@@ -767,12 +809,21 @@ class App:
             steps.append(asr_step)
             return steps
         steps = []
-        if auto.cookie_file("youtube"):
-            steps.append(("方案 1：带 Cookie 直抓字幕（快，不下载音频）",
-                          auto.ENGINE_A, ["--no-asr"]))
-        steps.append(("方案 2：免 Cookie 直取字幕（快，不下载音频）", auto.ENGINE_A2, None))
-        steps.append(asr_step)
-        steps.append(("方案 4：浏览器窗口验证取稿", auto.ENGINE_BROWSER, browser_args))
+        bot_blocked = (self.proxy_probe.get("level") == "bot")
+        if bot_blocked:
+            # 出口自检已判定被拦：带 Cookie / 免 Cookie 必然同门被拒，直接省掉这两步
+            self.push_log("\n[出口自检] 当前出口已被 YouTube 判为机器人，跳过直抓，直接走浏览器验证窗口。\n")
+        else:
+            if auto.cookie_file("youtube"):
+                steps.append(("方案 1：带 Cookie 直抓字幕（快，不下载音频）",
+                              auto.ENGINE_A, ["--no-asr"]))
+            steps.append(("方案 2：免 Cookie 直取字幕（快，不下载音频）", auto.ENGINE_A2, None))
+        if bot_blocked:
+            steps.append(("浏览器窗口验证取稿（出口自检已跳过直抓）", auto.ENGINE_BROWSER, browser_args))
+            steps.append(("自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"]))
+        else:
+            steps.append(("方案 3：浏览器窗口验证取稿", auto.ENGINE_BROWSER, browser_args))
+            steps.append(("方案 4：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"]))
         return steps
 
     @staticmethod
@@ -876,6 +927,7 @@ class App:
             self._start_task_worker(task)
         self._refresh_queue_view()
         self._update_progress_status()
+        self.set_mode(self.mode)   # 立刻切出「暂停 / 停止」，不要等到日志刷新
 
     def _start_task_worker(self, task):
         """每条任务独立线程 + 独立 job 私有输出区，互不抢临时文件、互不串台诊断。"""
@@ -955,7 +1007,7 @@ class App:
                 if "[浏览器手动窗口]" in out:
                     tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
                     task["error"] = (tried_txt + "已按你的选择打开默认浏览器手动验证窗口，请自行完成登录/验证"
-                                     "并复制字幕；想自动取稿并自动关窗，可把「验证窗口浏览器」切换为 Chrome / Edge。")
+                                     "并复制字幕；想自动取稿并自动关窗，可把「验证窗口浏览器」切换为标「自动取稿」的浏览器。")
                     self.push_log("\n[手动窗口] 第 %s 条：%s\n" % (tid, task["error"]))
                 else:
                     hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
@@ -1113,6 +1165,8 @@ class App:
         if not any(t["status"] == "waiting" for t in self.tasks):
             messagebox.showwarning("队列为空", "请先在上方输入视频链接（一行一个），点「加入队列」或直接点「开始队列」。")
             return
+        if time.time() - self.proxy_probe_ts > 120:
+            self._start_proxy_probe()   # 距上次自检超过 2 分钟，后台刷新一次
         self._schedule_queue()
 
     def on_pause(self):
@@ -1419,6 +1473,11 @@ class App:
                 item = self.q.get_nowait()
                 if item[0] == "log":
                     self._append_log(item[1])
+                elif item[0] == "probe":
+                    self._apply_probe_result(item[1])
+                    self.push_log("\n[出口自检] %s（代理：%s）\n" %
+                                  (self.proxy_probe["reason"],
+                                   self.proxy_probe.get("proxy") or "直连"))
                 elif item[0] == "status":
                     # 运行中由 _render_progress 统一维护一行进度，避免被零碎日志刷掉
                     if not any(t["status"] == "running" for t in self.tasks):
