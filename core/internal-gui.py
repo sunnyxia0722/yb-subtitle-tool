@@ -1131,7 +1131,10 @@ class App:
                    "以后不用再登录、也不用手动导 Cookie。",
               9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 8))
         btn(c0g, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
-        btn(c0g, "打开浏览器扩展管理页", self.on_open_extensions_page, primary=False).pack(side="left", padx=(8, 0))
+        for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
+            if cdp.find_browser(bkey):
+                btn(c0g, "打开 %s 扩展页" % bname,
+                    lambda k=bkey: self.on_open_extensions_page(k), primary=False).pack(side="left", padx=(8, 0))
 
         card1 = Card(outer)
         card1.pack_card(fill="x", pady=(0, 12))
@@ -1628,13 +1631,16 @@ class App:
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
         btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left")
-        btn(br, "打开浏览器扩展管理页", self.on_open_extensions_page, primary=False).pack(side="left", padx=(8, 0))
+        for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
+            if cdp.find_browser(bkey):
+                btn(br, "打开 %s 扩展页" % bname,
+                    lambda k=bkey: self.on_open_extensions_page(k), primary=False).pack(side="left", padx=(8, 0))
         btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
             "1. 点「打开扩展文件夹」，记住里面的「扩展」文件夹位置",
-            "2. 点「打开浏览器扩展管理页」→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选「扩展」文件夹",
+            "2. 点「打开 Chrome / Edge 扩展页」→ 开启「开发者模式」→「加载已解压的扩展程序」→ 选「扩展」文件夹",
             "3. 扩展图标出现 ✓ 即同步成功（配对码已自动读取，只需加载这一次；软件重启不用重配）",
         ):
             label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
@@ -1769,8 +1775,30 @@ class App:
         else:
             messagebox.showwarning("找不到扩展目录", "扩展文件夹不存在：%s" % bridge.EXT_DIR)
 
-    def on_open_extensions_page(self):
-        webbrowser.open("chrome://extensions")
+    def on_open_extensions_page(self, browser_key=None):
+        """直接用对应浏览器 exe 打开扩展管理页。
+
+        Windows 的 ShellExecute 不认识 chrome:// / edge:// 协议，交给 webbrowser.open
+        会报「无法打开此 'chrome' 链接，你的设备需要一个新应用才能打开此链接」。
+        必须把内部 URL 直接传给浏览器进程，且 Chrome/Edge 的 scheme 各自不同。
+        """
+        keys = [browser_key] if browser_key else ["chrome", "edge"]
+        for key in keys:
+            exe = cdp.find_browser(key)
+            if not exe:
+                continue
+            url = "edge://extensions" if key == "edge" else "chrome://extensions"
+            try:
+                subprocess.Popen([exe, url], cwd=os.path.dirname(exe))
+                return
+            except Exception:
+                continue
+        messagebox.showinfo(
+            "手动打开扩展管理页",
+            "没检测到 Chrome / Edge，或自动打开失败。请在你已登录 YouTube 的浏览器地址栏直接输入：\n"
+            "  Chrome / Chromium 系：chrome://extensions\n"
+            "  Edge：edge://extensions\n"
+            "然后开启「开发者模式」→「加载已解压的扩展程序」→ 选包内「扩展」文件夹。")
 
     def on_copy_pair_code(self):
         try:
