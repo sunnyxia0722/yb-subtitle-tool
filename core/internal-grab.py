@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-字幕提取工具（极简版）
-用法：把视频链接写到 步骤1：输入链接.txt 的第一行，双击 步骤2：一键抓字幕.bat。
-成品：文字稿生成在「输出」文件夹，文件名 = 20261213_视频标题_文字稿.txt（抓不到标题才退回视频ID），首行记录来源链接。
+字幕抓取与本地语音识别引擎（由桌面窗口调度，链接经 YB_SCRIBE_LINK_FILE 传入）。
+成品：文字稿生成在「输出」文件夹，文件名 = 日期_视频标题_文字稿.txt（抓不到标题才退回视频ID），首行记录来源链接。
      无字幕时会临时下载音频做语音识别，转写一结束就从磁盘删除（不进回收站），不留音频文件。
 """
 import os
@@ -19,7 +18,7 @@ import tempfile
 import importlib.util
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
-LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE") or os.path.join(BASE, "步骤1：输入链接.txt")
+LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE", "")
 # 并发时每个任务通过 YB_SCRIBE_JOB_ID 拿到私有输出与临时区，互不抢文件
 JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
 JOB_ROOT = os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID) if JOB_ID else None
@@ -447,6 +446,16 @@ def srt_to_txt(srt_path, txt_path, url=""):
     return len(lines_out)
 
 
+def keep_audio():
+    """设置页是否勾选「保留临时音频」；默认不保留，音频识别成功后即彻底删除。"""
+    try:
+        import json
+        with open(os.path.join(BASE, "配置.json"), "r", encoding="utf-8") as f:
+            return bool(json.load(f).get("keep_audio"))
+    except Exception:
+        return False
+
+
 def clean_tmp():
     """只删本任务临时区的字幕中间文件；音频由 remove_audio 单独处理。"""
     for ext in ("*.srt", "*.vtt", "*.ass", "*.json3"):
@@ -574,9 +583,17 @@ def diagnose(out, platform):
         return msg + ("\n  原始报错：" + raw_error if raw_error else "")
 
     # ---- 平台通用原因（先判，别被平台专属话术误伤）----
+    # 出口 IP 被降级时，yt-dlp 常把「播放器响应里没给字幕」报成 "There are no subtitles..."，
+    # 同时伴随 Only images / SABR-only / no title found；此时不能误判成「视频本身没有字幕」。
+    if ("no subtitles" in low and (
+            "only images are available" in low or "sabr-only" in low
+            or "no title found in player responses" in low
+            or "sign in to confirm" in low or "not a bot" in low)):
+        return tip("当前代理出口被 YouTube 降级，播放器响应里没有返回字幕轨（不代表视频本身没有字幕）；"
+                   "音频通道通常不受影响，下面用音频转写兜底即可。想直抓字幕可换住宅/家宽节点重试。"), True
     # 无字幕轨：明确没字幕，去降级语音识别
     if "no subtitles" in low or "no subtitles for the requested languages" in low:
-        return tip("这个视频本身没有可用的字幕轨，改用语音识别从音频转文字。"), True
+        return tip("这个视频在当前客户端下没有可用的字幕轨，改用语音识别从音频转文字。"), True
     # Cookie 文件格式不合法（旧版扩展把 Netscape 第 2 列写反）：不是登录失效，别让用户重导
     if "invalid netscape format cookies file" in low or "cookieloaderror" in low or "http.cookiejar bug" in low:
         return tip("扩展同步的 Cookie 文件格式异常（Netscape 第 2 列与域名前导点不匹配），"
@@ -1054,8 +1071,7 @@ def main():
 
     url = read_link()
     if not url:
-        print("\n[提示] 没读到链接。")
-        print("用记事本打开「步骤1：输入链接.txt」，删掉占位文字、第一行粘贴视频链接，保存后再双击。")
+        print("\n[提示] 没读到链接，请从「启动 YB Scribe.vbs」桌面窗口发起任务。")
         return
 
     platform = detect_platform(url)
@@ -1182,9 +1198,13 @@ def main():
                     print("  ", audio)
                     print("    （确认不用了可以手动删掉这个文件或「音频」文件夹）")
                 else:
-                    # 识别成功：音频是中间产物，直接从磁盘删除，不进回收站。
-                    remove_audio(audio)
-                    print("临时音频已自动清理，不占电脑空间。")
+                    # 识别成功：音频是中间产物，默认直接从磁盘删除；设置页可勾选保留。
+                    if keep_audio():
+                        print("已按设置保留临时音频（可在「设置」页关闭保留）：")
+                        print("  ", audio)
+                    else:
+                        remove_audio(audio)
+                        print("临时音频已自动清理，不占电脑空间。")
             else:
                 # 音频也下载失败：诊断具体原因，会员/私密/地区这类硬故障明确劝停，别再折腾
                 print("\n[音频下载失败] " + diagnose_audio(audio_out, platform))

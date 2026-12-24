@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-一键总控 internal-auto.py（YB Scribe）
-用户只需：把链接写进「步骤1：输入链接.txt」第一行 → 双击「启动 YB Scribe.bat」或备用 bat。
+调度内核 internal-auto.py（YB Scribe，由桌面窗口 internal-gui.py 调用）
 
-策略（2026-12-25 定稿）：
-  全自动链路，不读 stdin、不让用户在黑窗口选：
-    YouTube：扩展登录态直抓 → 本地 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频本地转写；
-    B站：免 Cookie 直取字幕 → 有 Cookie 直抓字幕 → 自动下载音频本地转写。
-  扩展同步的登录态与手动导入的 Cookie 分开存放，互不覆盖；没有对应来源时自动跳过那一步。
-  匿名出口自检只作提示，不跳过带登录态的直抓；仍失败则打印诊断安静返回。
+只负责方案编排、Cookie 校验、并发进程与结果归集；不读 stdin、不弹黑窗口。
+  YouTube：扩展登录态直抓 → 本地 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频本地转写；
+  B站：免 Cookie 直取字幕 → 有 Cookie 直抓字幕 → 自动下载音频本地转写。
+扩展同步的登录态与手动导入的 Cookie 分开存放，互不覆盖；没有对应来源时自动跳过那一步。
 """
 import os
 import sys
@@ -24,7 +21,6 @@ import http.cookiejar
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 PY = sys.executable                       # 包内 python.exe，不碰系统环境
-LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
 OUT_DIR = os.path.join(BASE, "输出")
 COOKIE_DIR = os.path.join(BASE, "Cookie")
 RUNTIME = os.path.join(BASE, "运行环境")
@@ -97,25 +93,6 @@ def clean_url(url):
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(keep), ""))
     except Exception:
         return s
-
-
-def read_link():
-    """只读第一行有效链接，兼容带引号和 BOM，顺手清洗追踪参数。"""
-    try:
-        with open(LINK_FILE, "r", encoding="utf-8-sig", errors="replace") as f:
-            for line in f:
-                line = line.strip().strip('"').strip("'").strip()
-                if line and not line.startswith("#") and ("://" in line or "youtu.be" in line):
-                    return clean_url(line)
-    except Exception:
-        pass
-    return ""
-
-
-def write_link(url):
-    """供 GUI 写入链接，保持「步骤1：输入链接.txt」作为唯一输入源（写干净链接）。"""
-    with open(LINK_FILE, "w", encoding="utf-8") as f:
-        f.write(clean_url(url) + "\n")
 
 
 def platform_of(url):
@@ -552,115 +529,6 @@ def _diagnose_hint(platform, stage="subs", output=None):
         return ""
 
 
-def manual_hint(platform):
-    """两路都没成功时给一句不打断流程的提示（不再读 stdin、不让用户输入/选择）。"""
-    print("\n[提示] 自动抓字幕与音频转写都没成功，可在界面查看诊断结果；")
-    print("       若视频需要登录、会员或受版权保护，请直接在浏览器打开视频页手动复制文字稿。")
-
-
-def process(url):
-    """完整跑一次任务，返回 (是否出稿, 新文件路径)。GUI 与命令行共用。
-
-    自动链路（全程无需选择、不读 stdin）：
-      YouTube：有 Cookie 直抓 → 免 Cookie 直取 → 下载音频本地转写；
-      B站：免 Cookie 直取 → 有 Cookie 直抓 → 下载音频本地转写；
-      仍失败则打印诊断，安静返回。
-    """
-    global _stop_requested
-    _stop_requested = False
-    platform = platform_of(url)
-    if not platform:
-        print("\n不认识这个链接，目前只支持 YouTube 和 B站。")
-        print("当前读到：", url)
-        return False, None
-    print("平台：%s" % ("YouTube" if platform == "youtube" else "B站"))
-    print("链接：%s" % url[:90])
-    os.makedirs(OUT_DIR, exist_ok=True)
-
-    steps = []
-    if platform == "youtube":
-        ext_ck = ext_cookie_file()
-        local_ck = cookie_file("youtube")
-        if ext_ck:
-            print("[检测] 已同步扩展登录态，优先用扩展登录态直抓字幕。")
-            steps.append(("方案 1：扩展登录态直抓字幕（快，不下载音频）", ENGINE_A, ["--no-asr"],
-                          {"YB_SCRIBE_COOKIE_FILE": ext_ck}))
-        if local_ck and os.path.abspath(local_ck) != os.path.abspath(ext_ck or ""):
-            print("[检测] 另有本地 Cookie（%s），扩展失败后接着尝试。" % os.path.basename(local_ck))
-            steps.append(("方案 %d：带本地 Cookie 直抓字幕（快，不下载音频）" % (len(steps) + 1),
-                          ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": local_ck}))
-        if not ext_ck and not local_ck:
-            print("[检测] 未配置 YouTube 登录态，先走免 Cookie 直取字幕；失败后再自动下载音频转写。")
-        steps.append(("方案 %d：免 Cookie 直取字幕（快，不下载音频）" % (len(steps) + 1), ENGINE_A2, None, {}))
-        steps.append(("方案 %d：自动下载音频并本地转写（无需手动选择）" % (len(steps) + 1),
-                      ENGINE_A, ["--asr-only"], {"YB_SCRIBE_COOKIE_FILE": ext_ck or local_ck or ""}))
-    else:
-        steps.append(("方案 1：B站免登录字幕直取（快，不下载音频）", ENGINE_B, None, {}))
-        if cookie_ready("bilibili")[0]:
-            cp = cookie_file("bilibili")
-            print("[检测] 已找到 B站 Cookie（%s），免登录失败后带 Cookie 直抓字幕。" % os.path.basename(cp))
-            steps.append(("方案 2：带 B站 Cookie 直抓字幕（不下载音频）", ENGINE_A, ["--no-asr"],
-                          {"YB_SCRIBE_COOKIE_FILE": cp}))
-        steps.append(("方案 %d：自动下载音频并本地转写（无需手动选择）" % (len(steps) + 1),
-                      ENGINE_A, ["--asr-only"], {}))
-
-    ok, result = False, None
-    for idx, (label, script, extra, step_env) in enumerate(steps):
-        prev = {}
-        for k, v in step_env.items():
-            prev[k] = os.environ.get(k)
-            if v:
-                os.environ[k] = v
-            else:
-                os.environ.pop(k, None)
-        try:
-            ok, result = try_engine(script, label, extra_args=extra)
-        finally:
-            for k, v in prev.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-        if ok or _stop_requested:
-            break
-        if idx + 1 < len(steps):
-            print("\n[自动切换] 上一步没出稿，自动尝试：%s" % steps[idx + 1][0])
-
-    if _stop_requested:
-        return False, None
-    if ok and result:
-        print("\n" + "=" * 56)
-        print("完成！文字稿已生成：")
-        print(result)
-        print("=" * 56)
-        if os.environ.get("YB_SCRIBE_NO_OPEN") != "1":
-            try:
-                os.startfile(OUT_DIR)
-            except Exception:
-                pass
-        return True, result
-    hint = _diagnose_hint(platform, "subs")
-    if hint:
-        print("\n[诊断] " + hint.replace("\n", "\n       "))
-    manual_hint(platform)
-    return False, None
-
-
-def main():
-    print("=" * 56)
-    print("       YB Scribe · 一键抓字幕（自动选择最佳方案）")
-    print("=" * 56)
-    removed = cleanup_stale()
-    if removed:
-        print("（已静默清理 %d 个上次遗留的临时碎片，不动你的链接/稿子/Cookie）" % removed)
-    url = read_link()
-    if not url:
-        print("\n没读到链接。用记事本打开「步骤1：输入链接.txt」，")
-        print("把示例换成视频链接，保证第一行就是链接，保存后再双击本工具。")
-        return
-    process(url)
-
-
 if __name__ == "__main__":
-    main()
+    print("YB Scribe 是桌面窗口程序，请双击「启动 YB Scribe.vbs」打开。")
     print("\n可直接关闭窗口。")

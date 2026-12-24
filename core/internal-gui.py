@@ -33,9 +33,9 @@ auto = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(auto)
 
 # CDP 一键读取 Cookie（纯标准库，不装插件、不碰 App-Bound Encryption）
-_spec_cdp = importlib.util.spec_from_file_location("yb_cdp", os.path.join(CORE, "internal-cdp.py"))
-cdp = importlib.util.module_from_spec(_spec_cdp)
-_spec_cdp.loader.exec_module(cdp)
+_spec_browser = importlib.util.spec_from_file_location("yb_browser", os.path.join(CORE, "internal-browser.py"))
+browser_mod = importlib.util.module_from_spec(_spec_browser)
+_spec_browser.loader.exec_module(browser_mod)
 
 # YouTube 出口快速自检（启动时后台判定代理出口是否被判机器人）
 _spec_probe = importlib.util.spec_from_file_location("yb_probe", os.path.join(CORE, "internal-probe.py"))
@@ -257,8 +257,8 @@ class App:
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
         # 方式 A 扩展可选浏览器：Chromium 系全支持，已登录 YouTube 的排最前并默认选中
-        self.window_browsers = cdp.detect_window_browsers()
-        ext_items = [x for x in self.window_browsers if x[3] == "cdp"]
+        self.window_browsers = browser_mod.detect_window_browsers()
+        ext_items = [x for x in self.window_browsers if x[3] == "chromium"]
         ext_items.sort(key=lambda x: (0 if x[4] else 1, x[0]))
         self.ext_browser_map = {}
         ext_choices = []
@@ -294,6 +294,7 @@ class App:
         self._load_last_result()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         auto.set_log_sink(self.push_log)   # 并发线程统一走线程安全日志队列
+        auto.cleanup_stale()               # 静默清理上次遗留的临时碎片，不动 Cookie/输出
         self.bridge_port = bridge.start()  # 启动本机 127.0.0.1 扩展同步服务
         self._refresh_bridge_label()
         self.root.after(80, self._poll)
@@ -441,7 +442,6 @@ class App:
         self.btn_stop.configure(fg=C["bad"], highlightbackground=C["bad"])
         btn(aux_actions, "清空输入", lambda: self.link_input.delete("1.0", "end"),
             primary=False).pack(side="right")
-        btn(aux_actions, "从链接文件导入", self.load_link_from_file, primary=False).pack(side="right", padx=(8, 0))
         btn(aux_actions, "加入队列", self.on_add_links, primary=False).pack(side="right", padx=(8, 0))
 
         # 卡片 2：任务队列
@@ -587,11 +587,17 @@ class App:
     def on_add_links(self):
         self.add_links_from_text(self.link_input.get("1.0", "end"))
 
-    def load_link_from_file(self):
-        link = auto.read_link()
-        if link:
-            self.link_input.insert("1.0", link + "\n")
-            self.push_log("\n[导入] 已从「步骤1：输入链接.txt」读取链接。\n")
+    @staticmethod
+    def _ip_block_reason(out):
+        """识别出口 IP 级风控/限流信号；命中后更弱的 Cookie 路线不可能绕过，直接音频兜底。"""
+        low = (out or "").lower()
+        if "429" in low or "too many requests" in low:
+            return "字幕下载被限流 429"
+        if "sign in to confirm" in low or "not a bot" in low:
+            return "出口 IP 被判机器人"
+        if "only images are available" in low or "sabr-only" in low:
+            return "YouTube 只返回图片/简化流（SABR-only 降级）"
+        return None
 
     @staticmethod
     def _success_method(label_text):
@@ -1020,7 +1026,6 @@ class App:
             task["elapsed"] = None
             total = sum(1 for t in self.tasks if t["status"] == "running")
             self.url_var.set(task["url"])
-            auto.write_link(task["url"])
             self.push_log("\n[队列] 开始第 %s 条（%s，并行 %d/%d）：%s\n" %
                           (task["id"], "YouTube" if task["plat"] == "youtube" else "B站",
                            total, MAX_PARALLEL, task["url"]))
@@ -1080,17 +1085,21 @@ class App:
                     if self.stop_all or auto._stop_flags.get(job) or auto._stop_requested:
                         stopped = True
                         break
-                    # 扩展登录态已经拿到字幕轨道、只是字幕文件下载被 429 限流时，
-                    # 更弱的本地 Cookie / 免 Cookie 路线不可能绕过，直接切到音频兜底，少等时间。
+                    # 扩展登录态已生效，但被出口 IP 级风控/限流（429 / 机器人验证 /
+                    # SABR-only 降级）挡住时，更弱的本地 Cookie / 免 Cookie 不可能绕过，
+                    # 直接切到音频兜底，省掉两轮重复碰壁的时间。
                     step_out = auto.last_output(job) or ""
-                    if (idx == 0 and step_env.get("YB_SCRIBE_COOKIE_FILE") == auto.ext_cookie_file()
-                            and "429" in step_out and "too many requests" in step_out.lower()):
+                    block_reason = (self._ip_block_reason(step_out)
+                                    if idx == 0 and step_env.get("YB_SCRIBE_COOKIE_FILE") == auto.ext_cookie_file()
+                                    else None)
+                    if block_reason:
                         asr_idx = next((j for j, s in enumerate(active_steps)
                                         if "--asr-only" in (s[2] or [])), None)
                         if asr_idx is not None and asr_idx > idx + 1:
                             self.push_log(
-                                "\n[任务#%s][智能降级] 扩展登录态有效、字幕轨道已找到，但字幕下载被 YouTube 限流 429；"
-                                "跳过本地 Cookie / 免 Cookie 路线，直接走音频转写兜底。\n" % tid)
+                                "\n[任务#%s][智能降级] 扩展登录态有效，但%s；"
+                                "本地 Cookie / 免 Cookie 不可能绕过出口级限制，直接走音频转写兜底。\n"
+                                % (tid, block_reason))
                             active_steps = active_steps[:idx + 1] + active_steps[asr_idx:]
                             active_total = len(active_steps)
                     if idx + 1 < len(active_steps):
@@ -1921,9 +1930,9 @@ class App:
         而 Chrome 已运行时命令行传 chrome:// 也会被静默忽略，所以由 ext_helper
         先 --new-window 拽出同配置的独立窗口，再只在这个新窗口的地址栏输入内部 URL。
         """
-        keys = [browser_key] if browser_key else [k for _, k, _, mode, _ in self.window_browsers if mode == "cdp"]
+        keys = [browser_key] if browser_key else [k for _, k, _, mode, _ in self.window_browsers if mode == "chromium"]
         for key in keys:
-            exe = cdp.find_browser(key)
+            exe = browser_mod.find_browser(key)
             if not exe:
                 continue
             try:
@@ -1952,7 +1961,7 @@ class App:
         if not browser_key:
             messagebox.showwarning("没找到可用浏览器", "请先在下拉框选择已装扩展的浏览器。", parent=self.root)
             return
-        exe = cdp.find_browser(browser_key)
+        exe = browser_mod.find_browser(browser_key)
         info = ext_helper.detect_installed(browser_key)
         if not info.get("installed"):
             messagebox.showinfo("尚未安装扩展", "该浏览器还没装扩展，请点「一键安装扩展」。", parent=self.root)
@@ -1985,7 +1994,7 @@ class App:
                                    "本机没检测到支持扩展的 Chromium 系浏览器，请用「备用 · 导入 cookies.txt」。",
                                    parent=self.root)
             return
-        exe = cdp.find_browser(browser_key)
+        exe = browser_mod.find_browser(browser_key)
         if not exe:
             messagebox.showwarning("没找到浏览器", "没检测到 %s，请先在已登录 YouTube 的浏览器手动打开扩展页。" % browser_key)
             return
@@ -2122,7 +2131,7 @@ class App:
         self.cookie_test_status.configure(text="● 正在访问 YouTube 验证 Cookie...", fg=C["muted"])
 
         def worker():
-            level, msg = cdp.test_cookie_live(p)
+            level, msg = browser_mod.test_cookie_live(p)
             self.q.put(("cookie_test", level, msg))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2426,9 +2435,22 @@ class App:
                  highlightthickness=1, highlightbackground=C["border"]).pack(side="left", fill="x", expand=True, ipady=6)
         btn(r, "保存", self.save_proxy).pack(side="left", padx=(8, 0))
 
+        self.keep_audio_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(inner2, text="保留临时音频（默认关闭：识别成功后立即清理，不占空间）",
+                       variable=self.keep_audio_var, command=self.save_keep_audio,
+                       bg=C["card"], fg=C["text"], activebackground=C["card"],
+                       selectcolor="#FFFFFF", font=(FONT, 9), anchor="w",
+                       cursor="hand2").pack(anchor="w", pady=(14, 0))
+
     def refresh_settings(self):
         cfg = load_config()
         self.proxy_var.set(cfg.get("proxy", ""))
+        self.keep_audio_var.set(bool(cfg.get("keep_audio")))
+
+    def save_keep_audio(self):
+        cfg = load_config()
+        cfg["keep_audio"] = bool(self.keep_audio_var.get())
+        save_config(cfg)
         try:
             out = subprocess.check_output([PY, "-m", "yt_dlp", "--version"],
                                           stderr=subprocess.STDOUT, timeout=10)
@@ -2454,7 +2476,9 @@ class App:
             old = sys.stdout
             sys.stdout = LogTee(self)
             try:
-                subprocess.run([PY, "-m", "pip", "install", "-U", "yt-dlp"], cwd=BASE)
+                # yt-dlp 与 yt-dlp-ejs 必须成对匹配，避免单升 yt-dlp 后 JS 挑战求解失效
+                subprocess.run([PY, "-m", "pip", "install", "-U",
+                                "yt-dlp==2026.12.12", "yt-dlp-ejs==0.9.0"], cwd=BASE)
             except Exception as e:
                 self.push_log("\n[更新失败] %s\n" % e)
             finally:

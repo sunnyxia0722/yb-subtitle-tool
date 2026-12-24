@@ -1,38 +1,28 @@
 # -*- coding: utf-8 -*-
-"""通过 Chrome DevTools Protocol 一键读取 YouTube 登录态 Cookie（无需插件、无需解密）。
+"""浏览器探测、代理解析与 Cookie 在线校验（YB Scribe）。
 
-原理：Chrome/Edge 127+ 的 App-Bound Encryption(v20) 让 yt-dlp 无法解密磁盘上的
-Cookie 数据库（yt-dlp #10927 / #15401）。CDP 是浏览器官方调试协议，直接由浏览器进程
-返回内存中的明文 Cookie，完全不碰磁盘加密层，不需要管理员权限、不需要注入进程、不装插件。
-
-绿色版约束：
-- 使用包内独立 user-data-dir，不碰日常浏览器的 profile，不写 AppData / 注册表；
-- 只导出 youtube.com / google.com 两个域的 Cookie；
-- 导出后立即关闭调试浏览器，避免调试端口常开的安全风险。
-
-参考实现：https://github.com/chenchen1010/youtube-download-skill
+只读探测本机已安装的 Chromium 系浏览器及默认 profile 的登录态元数据；
+不解密 Cookie、不启动调试浏览器、不写注册表、不碰用户标签页。
+登录态同步统一由包内 MV3 扩展完成（见 扩展/）。
 """
 
-import base64
 import json
 import os
 import socket
-import struct
 import subprocess
 import sys
-import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 MODERN_KEYS = ("__Secure-1PSID", "__Secure-3PSID", "__Secure-1PSIDTS",
                "__Secure-3PSIDTS", "LOGIN_INFO")
 ESSENTIAL_KEYS = ("SID", "HSID", "SSID", "APISID", "SAPISID")
-ALLOW_DOMAINS = ("youtube.com", "google.com")
-LOGIN_URL = ("https://accounts.google.com/ServiceLogin?service=youtube"
-             "&continue=https%3A%2F%2Fwww.youtube.com%2F")
 CHECK_URL = "https://www.youtube.com/robots.txt"
 PROXY_PORTS = (10808, 7890, 10809, 1080, 2080, 1087, 20808)
+TEST_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+BAD_COOKIE_MARKS = ("cookies are no longer valid", "login_required", "sign in to confirm",
+                    "please sign in", "cookie has expired", "invalid cookie",
+                    "requested format is not available")
 
 BROWSERS = {
     "chrome": [
@@ -91,18 +81,17 @@ BROWSERS = {
     ],
 }
 
-# 验证窗口可选浏览器：Chromium 系共用 CDP 可自动取稿，其余仅手动开窗
+# (显示名, key, exe, 是否 Chromium 系可装扩展)
 WINDOW_BROWSERS = (
-    ("Chrome", "chrome", "cdp"),
-    ("Edge", "edge", "cdp"),
-    ("QQ 浏览器", "qqbrowser", "cdp"),
-    ("360 极速浏览器", "360chrome", "cdp"),
-    ("Brave", "brave", "cdp"),
-    ("Opera", "opera", "cdp"),
-    ("Vivaldi", "vivaldi", "cdp"),
+    ("Chrome", "chrome", "chromium"),
+    ("Edge", "edge", "chromium"),
+    ("QQ 浏览器", "qqbrowser", "chromium"),
+    ("360 极速浏览器", "360chrome", "chromium"),
+    ("Brave", "brave", "chromium"),
+    ("Opera", "opera", "chromium"),
+    ("Vivaldi", "vivaldi", "chromium"),
     ("Firefox", "firefox", "manual"),
 )
-CDP_KEYS = tuple(k for _, k, m in WINDOW_BROWSERS if m == "cdp")
 
 _PROFILE_ROOTS = {
     "chrome": (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "User Data"),),
@@ -116,7 +105,6 @@ _PROFILE_ROOTS = {
     "firefox": (os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles"),),
 }
 
-
 _KEY_EXES = {
     "chrome": ("chrome.exe",),
     "edge": ("msedge.exe",),
@@ -127,7 +115,6 @@ _KEY_EXES = {
     "vivaldi": ("vivaldi.exe",),
     "firefox": ("firefox.exe",),
 }
-
 
 _NAME_KEYWORDS = {
     "chrome": ("google chrome",),
@@ -167,7 +154,6 @@ def _app_paths():
         except Exception:
             continue
 
-    # Uninstall 键里有安装目录（DisplayIcon / UninstallString / InstallLocation）
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         try:
             key = winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
@@ -202,7 +188,7 @@ def _app_paths():
 
 
 def find_browser(key):
-    """返回浏览器 exe 路径，找不到返回 None；先查常见路径，再查注册表 App Paths。"""
+    """返回浏览器 exe 路径，找不到返回 None。"""
     for p in BROWSERS.get(key, ()):
         if p and os.path.isfile(p):
             return p
@@ -259,9 +245,9 @@ def youtube_login_hint(key):
 
 
 def detect_window_browsers():
-    """探测本机已安装的所有验证窗口浏览器。
+    """探测本机已安装的浏览器。
 
-    返回 [(显示名, key, exe, mode, login_hint), ...]；mode 为 cdp（可自动取稿）或 manual。
+    返回 [(显示名, key, exe, mode, login_hint), ...]；mode 为 chromium（可装扩展）或 manual。
     """
     out = []
     for name, key, mode in WINDOW_BROWSERS:
@@ -269,168 +255,6 @@ def detect_window_browsers():
         if exe:
             out.append((name, key, exe, mode, youtube_login_hint(key)))
     return out
-
-
-def pick_port():
-    """在 9222-9249 之间挑一个空闲端口，避免和已有调试浏览器冲突。"""
-    for port in range(9222, 9250):
-        s = socket.socket()
-        try:
-            s.bind(("127.0.0.1", port))
-            return port
-        except OSError:
-            continue
-        finally:
-            s.close()
-    return 9222
-
-
-def cdp_ready(port):
-    """返回浏览器级 webSocketDebuggerUrl，未就绪返回 None。"""
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/json/version" % port,
-                                    timeout=2) as r:
-            return json.load(r).get("webSocketDebuggerUrl")
-    except (urllib.error.URLError, OSError, json.JSONDecodeError, TimeoutError):
-        return None
-
-
-class _WS:
-    """最小 RFC6455 WebSocket 文本客户端（仅标准库，够 CDP 用）。"""
-
-    def __init__(self, url, timeout=12):
-        u = urllib.parse.urlparse(url)
-        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
-        self.sock.settimeout(timeout)
-        self.buf = b""
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        path = u.path + ("?" + u.query if u.query else "")
-        req = ("GET %s HTTP/1.1\r\n"
-               "Host: %s:%d\r\n"
-               "Upgrade: websocket\r\n"
-               "Connection: Upgrade\r\n"
-               "Sec-WebSocket-Key: %s\r\n"
-               "Sec-WebSocket-Version: 13\r\n\r\n") % (path, u.hostname, u.port or 80, key)
-        self.sock.sendall(req.encode("ascii"))
-        while b"\r\n\r\n" not in self.buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise IOError("WebSocket 握手被关闭")
-            self.buf += chunk
-        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
-        if b" 101 " not in head.split(b"\r\n", 1)[0]:
-            raise IOError("WebSocket 握手失败")
-
-    def _read(self, n):
-        while len(self.buf) < n:
-            chunk = self.sock.recv(65536)
-            if not chunk:
-                raise IOError("WebSocket 连接中断")
-            self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
-
-    def _send_frame(self, opcode, payload):
-        mask = os.urandom(4)
-        n = len(payload)
-        head = bytearray([0x80 | opcode])
-        if n < 126:
-            head.append(0x80 | n)
-        elif n < 65536:
-            head.append(0x80 | 126)
-            head += struct.pack("!H", n)
-        else:
-            head.append(0x80 | 127)
-            head += struct.pack("!Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(head) + mask + masked)
-
-    def call(self, payload_obj):
-        """发送一条 JSON 请求并等待同 id 的响应。"""
-        req_id = payload_obj.get("id", 1)
-        data = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
-        self._send_frame(0x1, data)
-        parts = []
-        while True:
-            b1, b2 = self._read(2)
-            opcode = b1 & 0x0F
-            masked = b2 & 0x80
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read(8))[0]
-            mask = self._read(4) if masked else None
-            raw = self._read(length)
-            if mask:
-                raw = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
-            if opcode == 0x9:          # ping → pong
-                self._send_frame(0xA, raw)
-                continue
-            if opcode == 0x8:          # close
-                raise IOError("WebSocket 已关闭")
-            if opcode == 0x1:          # text
-                parts.append(raw)
-            elif opcode == 0x0 and parts:  # continuation
-                parts.append(raw)
-            else:
-                continue
-            if (b1 & 0x80) == 0:       # 还有后续分片
-                continue
-            msg = json.loads(b"".join(parts).decode("utf-8"))
-            parts = []
-            if msg.get("id") == req_id:
-                if "error" in msg:
-                    raise IOError(str(msg["error"]))
-                return msg.get("result", {})
-
-    def close(self):
-        try:
-            self.sock.close()
-        except Exception:
-            pass
-
-
-def get_cookies(port):
-    """调用浏览器级 Storage.getCookies，返回 CDP cookie 列表。"""
-    ws_url = cdp_ready(port)
-    if not ws_url:
-        raise IOError("CDP 未就绪")
-    ws = _WS(ws_url, timeout=15)
-    try:
-        return ws.call({"id": 1, "method": "Storage.getCookies", "params": {}}).get("cookies", [])
-    finally:
-        ws.close()
-
-
-def to_netscape(cookies):
-    """转成 yt-dlp 可用的 Netscape cookies.txt，只保留 youtube/google 域。"""
-    lines = [
-        "# Netscape HTTP Cookie File",
-        "# 由 YB Scribe 通过浏览器 CDP 一键导出",
-        "",
-    ]
-    kept = {}
-    for c in cookies:
-        domain = c.get("domain", "")
-        if not any(d in domain for d in ALLOW_DOMAINS):
-            continue
-        include_sub = "TRUE" if domain.startswith(".") else "FALSE"
-        secure = "TRUE" if c.get("secure") else "FALSE"
-        expires = c.get("expires", -1)
-        expiry = 0 if (expires is None or expires < 0) else int(expires)
-        lines.append("\t".join([
-            domain, include_sub, c.get("path", "/"), secure, str(expiry),
-            c["name"], c.get("value", ""),
-        ]))
-        kept[c["name"]] = expiry
-    return "\n".join(lines) + "\n", kept
-
-
-def is_logged_in(names):
-    if any(n in names for n in MODERN_KEYS):
-        return True
-    return all(n in names for n in ESSENTIAL_KEYS)
 
 
 def _system_proxy():
@@ -456,17 +280,14 @@ def _system_proxy():
 
 
 def resolve_proxy(config_file=None):
-    """取包内「配置.json」手填代理 → 系统代理 → 自动探测本机常见端口。
-
-    返回浏览器可直接用的代理地址（保留 socks5:// 给 Chrome），没有则返回 None。
-    """
+    """取包内「配置.json」手填代理 → 系统代理 → 自动探测本机常见端口。"""
     if config_file is None:
         config_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                    "配置.json")
     try:
         if os.path.isfile(config_file):
             with open(config_file, "r", encoding="utf-8") as f:
-                custom = (json.load(f).get("proxy") or "").strip()
+                custom = (json.loads(f.read()).get("proxy") or "").strip()
             if custom:
                 return custom
     except Exception:
@@ -496,10 +317,7 @@ def urllib_proxy(proxy):
 
 
 def check_reachable(proxy=None, timeout=6, url=None):
-    """打开登录窗口前先探测能否访问 YouTube，避免登录页一直转圈。
-
-    返回 (是否可达, 中文说明)。
-    """
+    """探测能否访问 YouTube，返回 (是否可达, 中文说明)。"""
     url = url or CHECK_URL
     try:
         p = urllib_proxy(proxy)
@@ -512,7 +330,6 @@ def check_reachable(proxy=None, timeout=6, url=None):
                 return True, ""
             return False, "目标站点返回 HTTP %d。" % r.status
     except urllib.error.HTTPError as e:
-        # 403/404 说明网络已通，只是 robots.txt 的访问权限问题
         if e.code in (401, 403, 404):
             return True, ""
         if e.code == 407:
@@ -534,83 +351,6 @@ def check_reachable(proxy=None, timeout=6, url=None):
         else:
             reason = str(e)[:70]
         return False, "无法连接 YouTube（%s）。" % reason
-
-
-def launch_browser(exe, profile_dir, port, headless=False, proxy=None, open_url=None):
-    """用独立 profile + 调试端口启动浏览器，默认打开 YouTube 登录页。"""
-    os.makedirs(profile_dir, exist_ok=True)
-    cmd = [
-        exe,
-        "--remote-debugging-port=%d" % port,
-        "--user-data-dir=%s" % profile_dir,
-        "--remote-allow-origins=*",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--new-window",
-    ]
-    if proxy:
-        cmd.append("--proxy-server=%s" % proxy)
-    if headless:
-        cmd.append("--headless=new")
-    cmd.append(open_url or LOGIN_URL)
-    return subprocess.Popen(cmd, cwd=os.path.dirname(exe))
-
-
-def close_browser(proc, ws=None, timeout=8):
-    """优雅关闭调试浏览器：先让浏览器自己退出以落盘 Cookie/登录态，超时再强制结束。
-
-    直接 taskkill /F 会让 Chromium 的 Cookies SQLite / Preferences 来不及 checkpoint，
-    表现就是「明明登录过，下次打开又要重新登录」；这里必须优先走 CDP Browser.close。
-    """
-    if proc is None:
-        return
-    if ws is not None:
-        try:
-            ws.sock.settimeout(2)
-            ws.call({"id": 999999, "method": "Browser.close"})
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=timeout)
-            return
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=2)
-        return
-    except Exception:
-        pass
-    try:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        proc.wait(timeout=3)
-        return
-    except Exception:
-        pass
-    try:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-    except Exception:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-
-
-def wait_cdp(port, timeout=25):
-    end = time.time() + timeout
-    while time.time() < end:
-        if cdp_ready(port):
-            return True
-        time.sleep(0.5)
-    return False
-
-
-# 真实请求验证 Cookie：借鉴 suravidl 的 "Test cookies"，本地时间戳不能证明服务端仍认
-TEST_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-BAD_COOKIE_MARKS = ("cookies are no longer valid", "login_required", "sign in to confirm",
-                    "please sign in", "cookie has expired", "invalid cookie",
-                    "requested format is not available")
 
 
 def test_cookie_live(cookie_path, timeout=25):

@@ -3,8 +3,8 @@
 """
 打包绿色版 zip（打包清单）：从「字幕工具-绿色版」文件夹生成 dist/字幕工具-绿色版.zip。
 规则：绿色、解压即用；排除真实 Cookie、用户产出、临时文件、个人配置，只保留程序与说明。
-清单集中在本文件顶部四组常量里，新增排除项只改这里；打包末尾做四项安全检查。
-用法：双击「打包.bat」，或命令行 python 打包.py
+清单集中在本文件顶部常量里，新增排除项只改这里；打包末尾做五项安全检查。
+用法：python pack.py
 """
 import os
 import sys
@@ -28,8 +28,12 @@ EXCLUDE_PATTERNS = (
     ".agent_harnesses.json",
 )
 # 这些“空壳”目录要在 zip 里保留（建目录项），方便解压后直接使用
-KEEP_EMPTY_DIRS = ("输出/", "日志/", "模型缓存/", "运行环境/",
-                   "Cookie/")
+KEEP_EMPTY_DIRS = ("输出/", "日志/", "模型缓存/", "Cookie/")
+# 已废弃的黑窗口入口/旧模块，不允许混入发行包（回归门禁）
+OBSOLETE_FILES = {
+    "步骤1：输入链接.txt", "步骤2：一键抓字幕.bat", "备用步骤（前两步失败才用）.bat",
+    "core/internal-cdp.py", "core/internal-clipboard.py", "打包.bat",
+}
 
 
 def should_skip_rel(rel):
@@ -68,7 +72,7 @@ def main():
     print("打包完成：", OUT_ZIP)
     print("文件数：", count)
     print("大小：%.1f MB" % (os.path.getsize(OUT_ZIP) / 1048576.0))
-    # 四项安全检查：真实 Cookie / 用户输出 / 临时音频 / 个人配置
+    # 五项安全检查：真实 Cookie / 用户输出 / 个人配置 / 临时区 / 废弃旧入口
     with zipfile.ZipFile(OUT_ZIP) as z:
         names = z.namelist()
         bad_cookie = [n for n in names
@@ -76,11 +80,15 @@ def main():
                       and "说明" not in n]
         bad_out = [n for n in names if "/输出/" in n or "/音频/" in n or "/模型缓存/" in n]
         bad_cfg = [n for n in names if n.endswith("配置.json")]
-        print("安全检查：Cookie=%s / 输出音频模型=%s / 个人配置=%s" % (
+        bad_tmp = [n for n in names if "/运行环境/_tmp/" in n]
+        bad_old = [n for n in names if n in OBSOLETE_FILES]
+        print("安全检查：Cookie=%s / 输出音频模型=%s / 个人配置=%s / 临时区=%s / 旧入口=%s" % (
             "干净" if not bad_cookie else "泄露 " + str(bad_cookie),
             "干净" if not bad_out else "泄露 " + str(bad_out[:5]),
-            "干净" if not bad_cfg else "泄露 " + str(bad_cfg)))
-        if bad_cookie or bad_out or bad_cfg:
+            "干净" if not bad_cfg else "泄露 " + str(bad_cfg),
+            "干净" if not bad_tmp else "残留 " + str(bad_tmp[:5]),
+            "干净" if not bad_old else "残留 " + str(bad_old)))
+        if bad_cookie or bad_out or bad_cfg or bad_tmp or bad_old:
             raise SystemExit("打包安全检查未通过，请检查排除清单后重新打包。")
 
 

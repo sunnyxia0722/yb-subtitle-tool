@@ -4,8 +4,8 @@
 路线A2：免 Cookie 直取 YouTube 字幕（InnerTube 方案）。
 原理：用 YouTube 网页播放器自己的接口（youtubei/v1/player，ANDROID 客户端身份）
       拿到字幕轨地址，再下载字幕正文。不需要登录 Cookie、不需要插件、不需要 JS 运行时。
-用法：把视频链接写到「步骤1：输入链接.txt」第一行，双击「步骤A2：免Cookie抓字幕.bat」。
-成品：和路线A 完全一样——「输出」文件夹里 日期_视频标题_文字稿.txt（抓不到标题才退回视频ID），首行来源链接。
+由桌面窗口调度，链接经 YB_SCRIBE_LINK_FILE 传入。
+成品：「输出」文件夹里 日期_视频标题_文字稿.txt（抓不到标题才退回视频ID），首行来源链接。
 依赖：只用 Python 标准库，零安装。
 """
 import os
@@ -18,7 +18,7 @@ import urllib.request
 import urllib.error
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
-LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE") or os.path.join(BASE, "步骤1：输入链接.txt")
+LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE", "")
 JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
 OUT_DIR = (os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID, "输出")
            if JOB_ID else os.path.join(BASE, "输出"))
@@ -238,10 +238,10 @@ def main():
     print("=" * 56)
     url = read_link()
     if not url:
-        print("错误：没读到视频链接。请把链接写到「步骤1：输入链接.txt」第一行。")
+        print("错误：没读到视频链接，请从「启动 YB Scribe.vbs」桌面窗口发起任务。")
         return
     if "youtube.com" not in url and "youtu.be" not in url:
-        print("错误：这条路线只支持 YouTube 链接。B站请用「步骤2：一键抓字幕.bat」。")
+        print("错误：这条路线只支持 YouTube 链接。")
         return
     vid = extract_id(url)
     if not vid:
