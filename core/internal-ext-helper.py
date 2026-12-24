@@ -30,7 +30,8 @@ from ctypes import wintypes
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXT_DIR = os.path.join(BASE, "扩展")
 DIALOG_TITLES = ("选择文件夹", "Select Folder", "浏览文件夹", "Browse For Folder",
-                 "选择扩展程序目录", "选择扩展程序", "Select Extension Directory")
+                 "选择扩展程序目录", "选择扩展程序", "选择扩展目录", "选择扩展",
+                 "Select Extension Directory", "Select Extension Folder")
 WM_SETTEXT = 0x000C
 WM_COMMAND = 0x0111
 BM_CLICK = 0x00F5
@@ -349,33 +350,55 @@ $root = [System.Windows.Automation.AutomationElement]::RootElement
 $trueCond = [System.Windows.Automation.Condition]::TrueCondition
 $devNames = @('开发者模式', '开发人员模式', '开发模式', 'Developer mode')
 $loadNames = @('加载已解压的扩展程序', '加载已解压扩展', '加载解压缩的扩展', '加载未打包的扩展程序', 'Load unpacked')
+# Edge 新版把「开发人员模式」收进扩展页右上角的「“扩展”菜单」里
+$menuNames = @('“扩展”菜单', '扩展菜单', '扩展程序菜单', 'Extensions menu')
 
-function Find-ExtControls {
-    $dev = $null; $load = $null
+function Get-ExtElements {
+    $res = @()
     $procs = Get-Process -Name __PROCNAME__ -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
     foreach ($p in $procs) {
         $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
         $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $c)
         foreach ($w in $wins) {
             try { $all = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond) } catch { continue }
-            foreach ($e in $all) {
-                try { $n = $e.Current.Name } catch { continue }
-                if (-not $dev -and $devNames -contains $n) { $dev = $e }
-                if (-not $load -and $loadNames -contains $n) { $load = $e }
-            }
+            foreach ($e in $all) { $res += $e }
         }
     }
-    return ,@($dev, $load)
+    return ,$res
+}
+
+function Find-Button($all, $names) {
+    foreach ($e in $all) {
+        try {
+            $ct = $e.Current.ControlType.ProgrammaticName
+            if ($ct -ne 'ControlType.Button' -and $ct -ne 'ControlType.CheckBox') { continue }
+            if ($names -contains $e.Current.Name) { return $e }
+        } catch {}
+    }
+    return $null
+}
+
+function Invoke-Menu($all) {
+    $m = Find-Button $all $menuNames
+    if ($m) {
+        try {
+            $m.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            return $true
+        } catch {}
+    }
+    return $false
 }
 
 $deadline = (Get-Date).AddSeconds(__TIMEOUT__)
-$found = @($null, $null)
+$dev = $null; $load = $null; $menuCalls = 0
 while ((Get-Date) -lt $deadline) {
-    $found = Find-ExtControls
-    if ($found[0] -or $found[1]) { break }
+    $all = Get-ExtElements
+    $dev = Find-Button $all $devNames
+    $load = Find-Button $all $loadNames
+    if ($dev -or $load) { break }
+    if ($menuCalls -lt 2) { if (Invoke-Menu $all) { $menuCalls++ } }
     Start-Sleep -Milliseconds 500
 }
-$dev = $found[0]
 if ($dev) {
     try {
         $tp = $dev.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
@@ -385,23 +408,27 @@ if ($dev) {
         } else {
             Write-Output 'DEV_ALREADY_ON'
         }
-        Start-Sleep -Milliseconds 900
+        Start-Sleep -Milliseconds 1200
     } catch {
-        Write-Output 'DEV_UNKNOWN'
+        try {
+            $dev.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            Write-Output 'DEV_ON'
+        } catch { Write-Output 'DEV_UNKNOWN' }
+        Start-Sleep -Milliseconds 1200
     }
 }
-$deadline2 = (Get-Date).AddSeconds(8)
-$load = $null
+$deadline2 = (Get-Date).AddSeconds(10)
+$menuCalls = 0
 while ((Get-Date) -lt $deadline2) {
-    $found = Find-ExtControls
-    $load = $found[1]
+    $all = Get-ExtElements
+    $load = Find-Button $all $loadNames
     if ($load) { break }
-    Start-Sleep -Milliseconds 400
+    if ($menuCalls -lt 2) { if (Invoke-Menu $all) { $menuCalls++ } }
+    Start-Sleep -Milliseconds 500
 }
 if (-not $load) { Write-Output 'NO_LOAD_BUTTON'; exit 2 }
 try {
-    $ip = $load.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $ip.Invoke()
+    $load.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Write-Output 'LOAD_CLICKED'
 } catch {
     Write-Output 'LOAD_INVOKE_FAILED'; exit 3
