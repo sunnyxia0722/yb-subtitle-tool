@@ -213,19 +213,6 @@ def find_browser(key):
     return None
 
 
-SUPPORTED_BROWSERS = (("Chrome", "chrome"), ("Edge", "edge"))
-
-
-def detect_browsers():
-    """探测本机已安装的支持一键登录的主流浏览器，返回 [(显示名, key, exe), ...]。"""
-    out = []
-    for name, key in SUPPORTED_BROWSERS:
-        exe = find_browser(key)
-        if exe:
-            out.append((name, key, exe))
-    return out
-
-
 def youtube_login_hint(key):
     """只读探测该浏览器默认 profile 是否存有 YouTube 登录态 Cookie 名称。
 
@@ -617,61 +604,6 @@ def wait_cdp(port, timeout=25):
             return True
         time.sleep(0.5)
     return False
-
-
-def export_once(browser_key, profile_dir, progress=None, cancel=None, timeout=600,
-                headless=False, proxy="__AUTO__"):
-    """一站式：检查网络 → 启动独立浏览器 → 等用户登录 → 自动导出 Netscape 文本 → 关闭浏览器。
-
-    返回 (是否成功, 说明文本)。progress(msg) 用于回传进度，cancel() 返回 True 可中止。
-    proxy="__AUTO__" 表示自动读配置/探测本机端口；传 None 表示强制直连。
-    """
-    exe = find_browser(browser_key)
-    if not exe:
-        return False, "没找到 %s 浏览器，请改用其它浏览器或导入 cookies.txt。" % browser_key
-    if proxy == "__AUTO__":
-        proxy = resolve_proxy()
-    # 先探测网络，避免登录页打不开、用户对着转圈干等
-    ok_net, why = check_reachable(proxy)
-    if not ok_net:
-        return False, ("YouTube 登录页打不开：%s 若你平时需要代理，请先在左侧「设置」页"
-                       "填好代理地址（如 socks5://127.0.0.1:10808）并开启代理软件，再点一键登录。"
-                       % why)
-    if progress:
-        progress("网络已连通（%s），正在打开独立的 %s 登录窗口..." %
-                 (proxy or "直连", browser_key))
-    port = pick_port()
-    proc = None
-    warned = False
-    try:
-        proc = launch_browser(exe, profile_dir, port, headless=headless, proxy=proxy)
-        if not wait_cdp(port, 25):
-            return False, "浏览器调试接口没就绪，请关闭已打开的窗口后重试。"
-        if progress:
-            progress("已打开独立的 %s 登录窗口，请在窗口里登录 YouTube（不会碰你日常的浏览器）..." %
-                     browser_key)
-        end = time.time() + timeout
-        started = time.time()
-        while time.time() < end:
-            if cancel and cancel():
-                return False, "已取消一键读取。"
-            try:
-                cookies = get_cookies(port)
-                text, kept = to_netscape(cookies)
-                if kept and is_logged_in(kept):
-                    return True, text
-                if not warned and not cookies and time.time() - started > 45 and progress:
-                    warned = True
-                    progress("登录窗口 45 秒还没有任何 Cookie，页面可能没加载出来。若一直转圈，"
-                             "请点「取消」后到「设置」页检查代理地址。")
-            except Exception:
-                pass
-            time.sleep(2)
-        return False, "等待登录超时（%d 分钟）。请在弹出的窗口里登录 YouTube 后重试。" % (timeout // 60)
-    except Exception as e:
-        return False, "一键读取失败：%s" % str(e)[:140]
-    finally:
-        close_browser(proc)
 
 
 # 真实请求验证 Cookie：借鉴 suravidl 的 "Test cookies"，本地时间戳不能证明服务端仍认
