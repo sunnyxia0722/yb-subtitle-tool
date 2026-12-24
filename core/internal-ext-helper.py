@@ -203,16 +203,37 @@ def _norm_path(p):
         return ""
 
 
+def local_ext_version():
+    """读取包内扩展版本号，用于识别浏览器里装的是不是旧版（旧版不会热更新）。"""
+    try:
+        with open(os.path.join(EXT_DIR, "manifest.json"), "r", encoding="utf-8") as f:
+            return str((json.load(f) or {}).get("version") or "")
+    except Exception:
+        return ""
+
+
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v or "0").split("."))
+    except Exception:
+        return (0,)
+
+
 def detect_installed(browser_key):
-    """只读浏览器配置，检测本扩展是否已安装、是否启用、开发者模式是否打开。
+    """只读浏览器配置，检测本扩展是否已安装、是否启用、开发者模式是否打开、是否为旧版。
 
     Chrome/Edge 把「加载已解压」的扩展登记在 Secure Preferences 的
     extensions.settings（location=4），开发者模式在 extensions.ui.developer_mode。
+    注意：Secure Preferences 不保存 unpacked 扩展的 manifest 字段，需要按 path
+    读磁盘上的 manifest.json，并从 active_permissions.api 判断是否含 alarms。
     绝不给浏览器写文件，也不改任何开关。
-    返回 dict：installed / enabled / dev_mode / unpacked / same_dir / profile / ext_id / path / checked
+    返回 dict：installed / enabled / dev_mode / unpacked / same_dir / profile /
+              ext_id / path / version / has_alarms / outdated / checked
     """
     res = {"installed": False, "enabled": False, "dev_mode": False, "unpacked": False,
-           "same_dir": False, "profile": "", "ext_id": "", "path": "", "checked": False}
+           "same_dir": False, "profile": "", "ext_id": "", "path": "",
+           "version": "", "has_alarms": False, "outdated": False, "checked": False}
+    local_ver = local_ext_version()
     local = os.environ.get("LOCALAPPDATA", "")
     for rel in USER_DATA_DIRS.get(browser_key, ()):
         root = os.path.join(local, rel)
@@ -262,11 +283,26 @@ def detect_installed(browser_key):
                     continue
                 state = info.get("state")
                 enabled = (state is None or state == 1) and not info.get("disable_reasons")
+                disk_man = {}
+                if path and os.path.isfile(os.path.join(path, "manifest.json")):
+                    try:
+                        with open(os.path.join(path, "manifest.json"), "r",
+                                  encoding="utf-8", errors="ignore") as mf:
+                            disk_man = json.load(mf) or {}
+                    except Exception:
+                        pass
+                api = ((info.get("active_permissions") or {}).get("api")
+                       or (info.get("granted_permissions") or {}).get("api")
+                       or disk_man.get("permissions") or [])
+                has_alarms = "alarms" in api
+                ver = str(disk_man.get("version") or man.get("version") or "")
+                outdated = (not has_alarms) or (bool(local_ver) and _ver_tuple(ver) < _ver_tuple(local_ver))
                 res.update({
                     "installed": True, "enabled": bool(enabled), "dev_mode": dev,
                     "unpacked": int(info.get("location") or 0) == 4,
                     "same_dir": same,
                     "profile": prof, "ext_id": eid, "path": path,
+                    "version": ver, "has_alarms": has_alarms, "outdated": outdated,
                 })
                 return res
     return res
@@ -554,6 +590,106 @@ def auto_click_ext_page(browser_key, timeout=25):
     return False, ("扩展页已打开，但自动点击没命中；请点【扩展页右上角】的「开发者模式」开关"
                    "（不是 Chrome 右上角三点菜单）→ 再点页面左上角「加载已解压的扩展程序」；"
                    "路径已复制好，文件夹选择框会自动填入（或按 Ctrl+V 回车）")
+
+
+# 旧版扩展不会热更新文件：检测到版本落后时，用 UIA 按控件名精确点卡片上的「重新加载」。
+# 只点属于「YB Scribe」卡片的按钮，或页面上唯一的「重新加载」按钮；绝不点「移除」。
+PS_RELOAD_SCRIPT = r'''
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationClient')
+[void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationTypes')
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$reloadNames = @('重新加载', '重新载入', 'Reload')
+$deadline = (Get-Date).AddSeconds(__TIMEOUT__)
+$target = $null; $count = 0
+while ((Get-Date) -lt $deadline) {
+    $cands = @()
+    $procs = Get-Process -Name __PROCNAME__ -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+    foreach ($p in $procs) {
+        $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $p.Id)
+        foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $c)) {
+            foreach ($nm in $reloadNames) {
+                try {
+                    $nc = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $nm)
+                    foreach ($e in $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $nc)) {
+                        try {
+                            if ($e.Current.ControlType.ProgrammaticName -ne 'ControlType.Button') { continue }
+                            $cands += $e
+                        } catch {}
+                    }
+                } catch {}
+            }
+        }
+    }
+    if ($cands.Count -gt 0) {
+        $count = $cands.Count
+        foreach ($e in $cands) {
+            $cur = $e; $inDoc = $false; $inToolbar = $false; $mine = $false
+            for ($i = 0; $i -lt 14; $i++) {
+                try {
+                    $cur = $walker.GetParent($cur)
+                    if ($null -eq $cur) { break }
+                    $ct = $cur.Current.ControlType.ProgrammaticName
+                    $nm = $cur.Current.Name
+                    if ($ct -eq 'ControlType.ToolBar') { $inToolbar = $true; break }
+                    if ($ct -eq 'ControlType.Document') { $inDoc = $true }
+                    if ($nm -and $nm.Contains('YB Scribe')) { $mine = $true }
+                } catch { break }
+            }
+            # 只点扩展页网页内容里的「重新加载」，绝不点浏览器工具栏的「重新加载此页」
+            if ($inDoc -and -not $inToolbar -and $mine) { $target = $e; break }
+        }
+        if ($null -eq $target) {
+            foreach ($e in $cands) {
+                $cur = $e; $inDoc = $false; $inToolbar = $false
+                for ($i = 0; $i -lt 14; $i++) {
+                    try {
+                        $cur = $walker.GetParent($cur)
+                        if ($null -eq $cur) { break }
+                        $ct = $cur.Current.ControlType.ProgrammaticName
+                        if ($ct -eq 'ControlType.ToolBar') { $inToolbar = $true; break }
+                        if ($ct -eq 'ControlType.Document') { $inDoc = $true }
+                    } catch { break }
+                }
+                if ($inDoc -and -not $inToolbar) { $target = $e; break }
+            }
+        }
+        if ($null -ne $target) { break }
+    }
+    Start-Sleep -Milliseconds 500
+}
+if ($null -eq $target) { Write-Output ('NO_RELOAD_BUTTON:' + $count); exit 2 }
+try {
+    $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Write-Output 'RELOAD_CLICKED'
+} catch {
+    Write-Output 'RELOAD_INVOKE_FAILED'; exit 3
+}
+'''
+
+
+def auto_reload_ext(browser_key, timeout=12):
+    """自动点扩展卡片上的「重新加载」，让磁盘上的新版本扩展生效。返回 (ok, msg)。"""
+    import base64
+    procname = PROC_NAMES.get(browser_key, "chrome")
+    script = PS_RELOAD_SCRIPT.replace("__PROCNAME__", procname).replace("__TIMEOUT__", str(timeout))
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        p = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+             "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            capture_output=True, timeout=timeout + 15,
+            creationflags=0x08000000,
+        )
+        out = (p.stdout or b"").decode("utf-8", "replace").strip()
+    except Exception as e:
+        return False, "自动重新加载不可用（%s）" % str(e)[:80]
+    if "RELOAD_CLICKED" in out:
+        return True, "已自动点「重新加载」更新扩展，约 3 秒后会自动同步一次。"
+    return False, ("自动点「重新加载」没命中，请在扩展页「YB Scribe 登录态同步」卡片上"
+                   "手动点一次「重新加载」（不是「移除」）")
 
 
 def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):

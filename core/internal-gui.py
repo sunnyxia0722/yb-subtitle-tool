@@ -286,6 +286,8 @@ class App:
             self._sync_mode_from_state()
             if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
                 self._refresh_bridge_card()
+        if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
+            self._refresh_bridge_card()
         self.root.after(6000, self._tick_bridge)
 
     # ---------- 主框架 ----------
@@ -1559,7 +1561,7 @@ class App:
         bc.pack(fill="x")
         label(bc, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
         label(bc, "在下方选择你平时已登录 YouTube 的浏览器（自动检测本机已装浏览器并标注登录状态），"
-                  "加载一次包内「扩展」文件夹，扩展每 3 分钟把当前登录态自动送给本软件。不用另输账号密码、"
+                  "加载一次包内「扩展」文件夹，扩展每 30 秒校验、YouTube/Google 登录态变化后即时自动送给本软件。不用另输账号密码、"
                   "不用手动导出 cookies.txt；同一浏览器只装一次，重复点「一键安装扩展」会先检测并提醒，不会重复安装。"
                   "重要：Chrome / Edge 规定「加载已解压」的扩展必须保持「开发者模式」开启才会运行，"
                   "装完不能关（关掉会停用扩展，不会卸载）；扩展权限已最小化（只取 youtube.com / google.com，"
@@ -1573,6 +1575,7 @@ class App:
                          highlightthickness=1, highlightbackground=C["border"])
             om.pack(side="left")
             btn(br, "一键安装扩展", self.on_one_click_ext, primary=False).pack(side="left", padx=(8, 0))
+            btn(br, "重新加载扩展", self.on_reload_ext, primary=False).pack(side="left", padx=(8, 0))
         else:
             label(br, "未检测到支持扩展的 Chromium 系浏览器，请用下方备用方式导入 cookies.txt", 9, color=C["bad"]).pack(side="left")
         btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
@@ -1662,6 +1665,19 @@ class App:
         ts = st.get("last_sync") or 0
         code = bridge.pair_code()
         installed = ext_helper.installed_all()
+        hit = next((v for v in installed.values() if v.get("installed")), None)
+        local_ver = ext_helper.local_ext_version()
+        # 浏览器对「加载已解压」的扩展不会热更新文件：旧版扩展必须点「重新加载」才生效。
+        # Secure Preferences 的权限缓存可能滞后，扩展自己上报的版本更权威。
+        stale = hit and hit.get("outdated")
+        ext_ver = str(st.get("ext_version") or "")
+        if stale and ext_ver and local_ver and ext_helper._ver_tuple(ext_ver) >= ext_helper._ver_tuple(local_ver):
+            stale = False
+        stale_tip = ""
+        if stale:
+            stale_tip = ("\n  ⚠ 检测到浏览器里装的是旧版扩展（%s，当前包内为 %s），不会自动更新，"
+                         "也不会自动同步。点上方「重新加载扩展」让新版生效即可，不用重装。"
+                         % (hit.get("version") or "旧版", local_ver or "新版"))
         if ts:
             t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
             age_min = int((time.time() - ts) // 60)
@@ -1670,18 +1686,24 @@ class App:
                     (st.get("browser") or "浏览器", t, st.get("count", 0), code,
                      getattr(self, "bridge_port", "")))
             fg = C["ok"]
-            if age_min >= 10:
+            if age_min >= 5:
                 text += ("\n  注意：已 %d 分钟没收到同步。若浏览器启动时点了「关闭开发者模式扩展」，"
-                         "扩展会被停用；请到扩展页重新打开「开发者模式」并点扩展图标「立即同步一次」。"
+                         "扩展会被停用；请到扩展页重新打开「开发者模式」并点「重新加载扩展」。"
                          % age_min)
+                fg = C["warn"]
+            if stale_tip:
+                text += stale_tip
                 fg = C["warn"]
         else:
             err = str(st.get("ext_error") or "").strip()
-            hit = next((v for v in installed.values() if v.get("installed")), None)
-            if err:
+            if stale:
+                text = ("● 检测到浏览器里装的是旧版扩展，还没同步成功。" + stale_tip.strip()
+                        + "（本机端口 %s，配对码 %s）" % (getattr(self, "bridge_port", ""), code))
+                fg = C["bad"]
+            elif err:
                 text = ("● 扩展已安装，但还没同步成功：%s。\n"
                         "  请在已登录 YouTube 的浏览器点扩展图标 →「立即同步一次」；"
-                        "若仍是「没找到正在运行的 YB Scribe 软件」，请重启软件后点扩展图标重试。"
+                        "若扩展图标显示「同步中…」不动，点上方「重新加载扩展」。"
                         "（本机端口 %s，配对码 %s）" % (err, getattr(self, "bridge_port", ""), code))
                 fg = C["bad"]
             elif hit:
@@ -1692,7 +1714,7 @@ class App:
             else:
                 text = ("● 等待扩展连接：本机同步服务已就绪（配对码 %s）；"
                         "按上方步骤在已登录 YouTube 的浏览器一键安装扩展即可。"
-                        "装好后点一次扩展图标 →「立即同步一次」可立刻生效（之后每 3 分钟自动同步）。" % code)
+                        "装好后每 30 秒校验、登录态变化即时同步，软件重启无需重配。" % code)
                 fg = C["muted"]
         self.bridge_state_label.configure(text=text, fg=fg)
 
@@ -1733,6 +1755,32 @@ class App:
             self.bridge_state_label.configure(text="● " + msg, fg=C["primary"])
         self.push_log("\n[扩展安装] " + msg + "\n")
 
+    def on_reload_ext(self, browser_key=None):
+        """让已装扩展加载磁盘上的新版本：打开扩展页并自动点「重新加载」（不会重装、不会移除）。"""
+        if not browser_key:
+            browser_key = self.ext_browser_map.get(self.ext_browser_var.get())
+        if not browser_key:
+            messagebox.showwarning("没找到可用浏览器", "请先在下拉框选择已装扩展的浏览器。", parent=self.root)
+            return
+        exe = cdp.find_browser(browser_key)
+        info = ext_helper.detect_installed(browser_key)
+        if not info.get("installed"):
+            messagebox.showinfo("尚未安装扩展", "该浏览器还没装扩展，请点「一键安装扩展」。", parent=self.root)
+            return
+
+        def worker():
+            try:
+                ext_helper.open_ext_page(browser_key, exe)
+                ok, msg = ext_helper.auto_reload_ext(browser_key, timeout=12)
+                self.q.put(("ext_status", msg))
+                if ok:
+                    time.sleep(2)
+                    self.q.put(("ext_status", "扩展已重新加载，约 3 秒内会自动同步一次登录态。"))
+            except Exception as e:
+                self.q.put(("ext_status", "重新加载扩展失败：%s" % str(e)[:100]))
+
+        threading.Thread(target=worker, name="yb-ext-reload", daemon=True).start()
+
     def on_one_click_ext(self, browser_key=None):
         """一键安装扩展：按所选浏览器自动开扩展页、点开发者模式与加载已解压、自动填路径。"""
         if not browser_key:
@@ -1771,9 +1819,14 @@ class App:
                 self.bridge_state_label.configure(text="● " + msg, fg=C["warn"])
                 self.on_open_extensions_page(browser_key)
                 return
+            if info.get("outdated"):
+                # 浏览器不会热更新「加载已解压」的扩展：自动点一次「重新加载」让新版生效
+                self.q.put(("ext_status", "检测到 %s 的扩展是旧版，正在自动点「重新加载」更新…" % bname))
+                self.on_reload_ext(browser_key)
+                return
             msg = ("%s 已经装过「%s」，同一浏览器不需要重复安装。\n\n"
                    "若首页仍显示「扩展同步：未连接」，点浏览器右上角扩展图标 →「立即同步一次」；"
-                   "若刚更新过软件，请到扩展页卡片点一次「重新加载」让新代码生效。"
+                   "若扩展图标停在「同步中…」不动，点「重新加载扩展」即可。"
                    % (bname, ext_helper.EXT_NAME))
             messagebox.showinfo("已安装，无需重复安装", msg, parent=self.root)
             self.bridge_state_label.configure(text="● " + msg, fg=C["ok"])

@@ -10,7 +10,7 @@
 本模块走官方扩展 API（chrome.cookies.getAll）：扩展运行在浏览器进程内，由浏览器
 自行解密并返回明文 Cookie，完全不碰 ABE、不注入进程、不需要管理员权限。
 用户只需在日常已登录 YouTube 的 Chrome/Edge 里加载一次包内「扩展」文件夹，
-之后扩展每 3 分钟把 youtube.com / google.com 的登录态自动推送到本机回环服务，
+之后扩展每 30 秒校验、YouTube/Google 登录态变化时即时把登录态推送到本机回环服务，
 软件直接拿来用，不再弹小窗、不再手动导 cookies.txt。
 
 安全边界：
@@ -162,6 +162,7 @@ class _Handler(BaseHTTPRequestHandler):
             _write_status(ext_ok=ok,
                           ext_error="" if ok else str(data.get("error") or "同步失败")[:200],
                           ext_browser=str(data.get("browser") or "")[:40],
+                          ext_version=str(data.get("version") or "")[:20],
                           ext_at=time.time())
             self._json({"ok": True})
             return
@@ -182,7 +183,8 @@ class _Handler(BaseHTTPRequestHandler):
         count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
         _write_status(last_sync=time.time(), browser=browser, count=count,
                       cookie_file=os.path.basename(EXT_COOKIE_FILE),
-                      ext_ok=True, ext_error="", ext_browser=browser)
+                      ext_ok=True, ext_error="", ext_browser=browser,
+                      ext_version=str(data.get("version") or "")[:20])
         self._json({"ok": True, "msg": msg, "count": count})
 
 
