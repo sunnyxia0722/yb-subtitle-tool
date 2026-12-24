@@ -30,6 +30,8 @@ ESSENTIAL_KEYS = ("SID", "HSID", "SSID", "APISID", "SAPISID")
 ALLOW_DOMAINS = ("youtube.com", "google.com")
 LOGIN_URL = ("https://accounts.google.com/ServiceLogin?service=youtube"
              "&continue=https%3A%2F%2Fwww.youtube.com%2F")
+CHECK_URL = "https://www.youtube.com/robots.txt"
+PROXY_PORTS = (10808, 7890, 10809, 1080, 2080, 1087, 20808)
 
 BROWSERS = {
     "chrome": [
@@ -219,7 +221,110 @@ def is_logged_in(names):
     return all(n in names for n in ESSENTIAL_KEYS)
 
 
-def launch_browser(exe, profile_dir, port, headless=False):
+def _system_proxy():
+    """读取 Windows 当前用户的「系统代理」设置（只读，不写注册表）。"""
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+            enable, _ = winreg.QueryValueEx(k, "ProxyEnable")
+            server, _ = winreg.QueryValueEx(k, "ProxyServer")
+        if not enable or not server:
+            return None
+        server = server.strip()
+        if ";" in server:
+            parts = dict(p.split("=", 1) for p in server.split(";") if "=" in p)
+            server = parts.get("https") or parts.get("http") or ""
+        if not server:
+            return None
+        return server if "://" in server else "http://" + server
+    except Exception:
+        return None
+
+
+def resolve_proxy(config_file=None):
+    """取包内「配置.json」手填代理 → 系统代理 → 自动探测本机常见端口。
+
+    返回浏览器可直接用的代理地址（保留 socks5:// 给 Chrome），没有则返回 None。
+    """
+    if config_file is None:
+        config_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "配置.json")
+    try:
+        if os.path.isfile(config_file):
+            with open(config_file, "r", encoding="utf-8") as f:
+                custom = (json.load(f).get("proxy") or "").strip()
+            if custom:
+                return custom
+    except Exception:
+        pass
+    sys_proxy = _system_proxy()
+    if sys_proxy:
+        return sys_proxy
+    for port in PROXY_PORTS:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.25)
+        try:
+            ok = s.connect_ex(("127.0.0.1", port)) == 0
+        except Exception:
+            ok = False
+        finally:
+            s.close()
+        if ok:
+            return "http://127.0.0.1:%d" % port
+    return None
+
+
+def urllib_proxy(proxy):
+    """urllib 不支持 socks5，预检时统一转成 http:// 的 CONNECT 隧道。"""
+    if proxy and proxy.startswith("socks5://"):
+        return "http://" + proxy[len("socks5://"):]
+    return proxy
+
+
+def check_reachable(proxy=None, timeout=6, url=None):
+    """打开登录窗口前先探测能否访问 YouTube，避免登录页一直转圈。
+
+    返回 (是否可达, 中文说明)。
+    """
+    url = url or CHECK_URL
+    try:
+        p = urllib_proxy(proxy)
+        opener = (urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": p, "https": p}))
+            if p else urllib.request.build_opener())
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with opener.open(req, timeout=timeout) as r:
+            if r.status < 500:
+                return True, ""
+            return False, "目标站点返回 HTTP %d。" % r.status
+    except urllib.error.HTTPError as e:
+        # 403/404 说明网络已通，只是 robots.txt 的访问权限问题
+        if e.code in (401, 403, 404):
+            return True, ""
+        if e.code == 407:
+            return False, "代理需要账号密码认证，请在「设置」页填写带认证的代理地址。"
+        return False, "目标站点返回 HTTP %d。" % e.code
+    except Exception as e:
+        raw = str(e).lower()
+        if "10061" in raw or "actively refused" in raw or "积极拒绝" in str(e):
+            reason = "代理端口没开或地址填错"
+        elif "timed out" in raw or "timeout" in raw or "超时" in str(e):
+            reason = "连接超时"
+        elif "getaddrinfo" in raw or "name or service" in raw:
+            reason = "代理地址无法解析"
+        elif "407" in raw:
+            reason = "代理需要账号密码"
+        elif ("ssl:" in raw or "unexpected_eof" in raw or "connection reset" in raw
+              or "远程主机强迫关闭" in str(e)):
+            reason = "网络连接被中断，通常需要代理才能访问"
+        else:
+            reason = str(e)[:70]
+        return False, "无法连接 YouTube（%s）。" % reason
+
+
+def launch_browser(exe, profile_dir, port, headless=False, proxy=None):
     """用独立 profile + 调试端口启动浏览器，打开 YouTube 登录页。"""
     os.makedirs(profile_dir, exist_ok=True)
     cmd = [
@@ -231,6 +336,8 @@ def launch_browser(exe, profile_dir, port, headless=False):
         "--no-default-browser-check",
         "--new-window",
     ]
+    if proxy:
+        cmd.append("--proxy-server=%s" % proxy)
     if headless:
         cmd.append("--headless=new")
     cmd.append(LOGIN_URL)
@@ -261,24 +368,38 @@ def wait_cdp(port, timeout=25):
 
 
 def export_once(browser_key, profile_dir, progress=None, cancel=None, timeout=600,
-                headless=False):
-    """一站式：启动独立浏览器 → 等用户登录 → 自动导出 Netscape 文本 → 关闭浏览器。
+                headless=False, proxy="__AUTO__"):
+    """一站式：检查网络 → 启动独立浏览器 → 等用户登录 → 自动导出 Netscape 文本 → 关闭浏览器。
 
     返回 (是否成功, 说明文本)。progress(msg) 用于回传进度，cancel() 返回 True 可中止。
+    proxy="__AUTO__" 表示自动读配置/探测本机端口；传 None 表示强制直连。
     """
     exe = find_browser(browser_key)
     if not exe:
         return False, "没找到 %s 浏览器，请改用其它浏览器或导入 cookies.txt。" % browser_key
+    if proxy == "__AUTO__":
+        proxy = resolve_proxy()
+    # 先探测网络，避免登录页打不开、用户对着转圈干等
+    ok_net, why = check_reachable(proxy)
+    if not ok_net:
+        return False, ("YouTube 登录页打不开：%s 若你平时需要代理，请先在左侧「设置」页"
+                       "填好代理地址（如 socks5://127.0.0.1:10808）并开启代理软件，再点一键登录。"
+                       % why)
+    if progress:
+        progress("网络已连通（%s），正在打开独立的 %s 登录窗口..." %
+                 (proxy or "直连", browser_key))
     port = pick_port()
     proc = None
+    warned = False
     try:
-        proc = launch_browser(exe, profile_dir, port, headless=headless)
+        proc = launch_browser(exe, profile_dir, port, headless=headless, proxy=proxy)
+        if not wait_cdp(port, 25):
+            return False, "浏览器调试接口没就绪，请关闭已打开的窗口后重试。"
         if progress:
             progress("已打开独立的 %s 登录窗口，请在窗口里登录 YouTube（不会碰你日常的浏览器）..." %
                      browser_key)
-        if not wait_cdp(port, 25):
-            return False, "浏览器调试接口没就绪，请关闭已打开的窗口后重试。"
         end = time.time() + timeout
+        started = time.time()
         while time.time() < end:
             if cancel and cancel():
                 return False, "已取消一键读取。"
@@ -287,6 +408,10 @@ def export_once(browser_key, profile_dir, progress=None, cancel=None, timeout=60
                 text, kept = to_netscape(cookies)
                 if kept and is_logged_in(kept):
                     return True, text
+                if not warned and not cookies and time.time() - started > 45 and progress:
+                    warned = True
+                    progress("登录窗口 45 秒还没有任何 Cookie，页面可能没加载出来。若一直转圈，"
+                             "请点「取消」后到「设置」页检查代理地址。")
             except Exception:
                 pass
             time.sleep(2)

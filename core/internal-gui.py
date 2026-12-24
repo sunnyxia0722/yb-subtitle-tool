@@ -226,6 +226,7 @@ class App:
         self._build_page_settings()
         self.show_page("抓字幕")
         self._sync_mode_from_state()
+        self._sync_cdp_buttons()
         self._load_last_result()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(80, self._poll)
@@ -909,8 +910,7 @@ class App:
                         self._set_cookie_status(self.cdp_status, True, msg)
                     else:
                         self.cdp_running = False
-                        self.btn_cdp_login.configure(state="normal")
-                        self.btn_cdp_cancel.configure(state="disabled")
+                        self._sync_cdp_buttons()
                         self._set_cookie_status(self.cdp_status, ok, msg)
                         if ok:
                             self._after_cookie_installed("CDP 一键读取")
@@ -950,7 +950,9 @@ class App:
         c1.pack(fill="x")
         label(c1, "方式一 · 一键读取 Cookie（无需插件，推荐）", 11, True).pack(anchor="w")
         label(c1, "点按钮会打开一个独立的 Chrome / Edge 登录窗口（不碰你日常浏览器、不装插件、不用改加密设置）。"
-                  "在里面登录一次 YouTube，登录成功会自动保存 Cookie 并关闭窗口，一次配好长期可用。",
+                  "在里面登录一次 YouTube，登录成功会自动保存 Cookie 并关闭窗口，一次配好长期可用。"
+                  "已有有效 Cookie 时本按钮自动置灰，只有 Cookie 失效或换账号才需点「更换 Cookie」。"
+                  "登录窗口会自动沿用「设置」页配置的代理，或自动探测系统代理。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 10))
         r1 = tk.Frame(c1, bg=C["card"])
         r1.pack(fill="x")
@@ -960,7 +962,10 @@ class App:
                      highlightthickness=1, highlightbackground=C["border"])
         om.pack(side="left")
         self.btn_cdp_login = btn(r1, "一键登录并自动保存 Cookie", self.on_cdp_login)
+        self.btn_cdp_login.configure(disabledforeground="#94A3B8")
         self.btn_cdp_login.pack(side="left", padx=(8, 0))
+        self.btn_cdp_relogin = btn(r1, "更换 Cookie（重新登录）", self.on_cdp_relogin, primary=False)
+        self.btn_cdp_relogin.pack(side="left", padx=(8, 0))
         self.btn_cdp_cancel = btn(r1, "取消", self.cancel_cdp_login, primary=False)
         self.btn_cdp_cancel.configure(state="disabled", fg=C["bad"], highlightbackground=C["bad"])
         self.btn_cdp_cancel.pack(side="left", padx=(8, 0))
@@ -1027,6 +1032,32 @@ class App:
         self.cookie_page_info.configure(
             text=("当前使用：%s（修改于 %s）· 导入新 Cookie 会自动替换旧文件" % (name, mtime)) if ok
             else "尚未找到有效 Cookie。用上方任一方式导入即可，不用手动改文件。")
+        self._sync_cdp_buttons()
+        if not self.cdp_running:
+            if ok:
+                self._set_cookie_status(
+                    self.cdp_status, True,
+                    "已配置好 YouTube Cookie，无需重复读取；只有 Cookie 失效或需要换账号时，"
+                    "才点「更换 Cookie（重新登录）」。")
+            else:
+                self._set_cookie_status(
+                    self.cdp_status, True,
+                    "提示：登录成功后会自动保存 Cookie 并关闭登录窗口，无需手动操作。"
+                    "若登录页打不开，请先在「设置」页配置代理。")
+
+    def _sync_cdp_buttons(self):
+        """已配置时灰掉「一键登录」，避免重复点开登录窗口；保留「更换 Cookie」入口。"""
+        if not hasattr(self, "btn_cdp_login"):
+            return
+        ok, _, _ = auto.cookie_info("youtube")
+        if self.cdp_running:
+            self.btn_cdp_login.configure(state="disabled")
+            self.btn_cdp_relogin.configure(state="disabled")
+            self.btn_cdp_cancel.configure(state="normal")
+        else:
+            self.btn_cdp_login.configure(state="disabled" if ok else "normal")
+            self.btn_cdp_relogin.configure(state="normal" if ok else "disabled")
+            self.btn_cdp_cancel.configure(state="disabled")
 
     def _set_cookie_status(self, lbl, ok, msg):
         lbl.configure(text="● " + msg, fg=C["ok"] if ok else C["bad"])
@@ -1062,14 +1093,35 @@ class App:
 
     def on_cdp_login(self):
         """方式一：独立 profile 浏览器 + CDP 自动读取登录态，无需插件、无需解密。"""
+        ok, _, _ = auto.cookie_info("youtube")
+        if ok and not self.cdp_running:
+            self._set_cookie_status(
+                self.cdp_status, True,
+                "已经配置好 YouTube Cookie，无需重复读取；要更换请点「更换 Cookie（重新登录）」。")
+            self._sync_cdp_buttons()
+            return
+        self._start_cdp_login()
+
+    def on_cdp_relogin(self):
+        """Cookie 失效或换账号时才重新登录，先确认再覆盖旧 Cookie。"""
+        if self.cdp_running or self.running:
+            return
+        yes = messagebox.askyesno(
+            "重新登录并覆盖 Cookie",
+            "当前已有有效的 YouTube Cookie。\n\n"
+            "重新登录会打开一个独立浏览器窗口，成功后覆盖旧 Cookie。\n"
+            "确定继续吗？")
+        if yes:
+            self._start_cdp_login()
+
+    def _start_cdp_login(self):
         if self.cdp_running or self.running:
             return
         key = "edge" if self.cdp_browser_var.get() == "Edge" else "chrome"
         self.cdp_running = True
         self.cdp_cancel.clear()
-        self.btn_cdp_login.configure(state="disabled")
-        self.btn_cdp_cancel.configure(state="normal")
-        self._set_cookie_status(self.cdp_status, True, "正在打开独立的浏览器登录窗口...")
+        self._sync_cdp_buttons()
+        self._set_cookie_status(self.cdp_status, True, "正在检查网络并打开独立的浏览器登录窗口...")
 
         def progress(msg):
             self.q.put(("cdp_status", ("progress", True, msg)))
