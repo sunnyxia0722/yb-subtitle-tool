@@ -446,16 +446,6 @@ def srt_to_txt(srt_path, txt_path, url=""):
     return len(lines_out)
 
 
-def keep_audio():
-    """设置页是否勾选「保留临时音频」；默认不保留，音频识别成功后即彻底删除。"""
-    try:
-        import json
-        with open(os.path.join(BASE, "配置.json"), "r", encoding="utf-8") as f:
-            return bool(json.load(f).get("keep_audio"))
-    except Exception:
-        return False
-
-
 def clean_tmp():
     """只删本任务临时区的字幕中间文件；音频由 remove_audio 单独处理。"""
     for ext in ("*.srt", "*.vtt", "*.ass", "*.json3"):
@@ -1192,19 +1182,11 @@ def main():
                 audio_saved = audio
                 print("音频已下载到临时区（%.1f MB），开始识别..." % (os.path.getsize(audio) / 1048576.0))
                 n = transcribe_audio(audio, txt_path, url)
+                # 音频只是中间产物，无论识别成功与否都立即彻底删除，不保留、不占空间。
+                remove_audio(audio)
+                print("临时音频已自动清理，不占电脑空间。")
                 if n is None:
-                    # 识别失败：保留音频，方便排查和重跑（下次可续传，不必重新下载）
-                    print("这次没识别出文字，音频已保留，方便你排查或重跑：")
-                    print("  ", audio)
-                    print("    （确认不用了可以手动删掉这个文件或「音频」文件夹）")
-                else:
-                    # 识别成功：音频是中间产物，默认直接从磁盘删除；设置页可勾选保留。
-                    if keep_audio():
-                        print("已按设置保留临时音频（可在「设置」页关闭保留）：")
-                        print("  ", audio)
-                    else:
-                        remove_audio(audio)
-                        print("临时音频已自动清理，不占电脑空间。")
+                    print("这次没识别出文字，可把日志截图发来排查后重试。")
             else:
                 # 音频也下载失败：诊断具体原因，会员/私密/地区这类硬故障明确劝停，别再折腾
                 print("\n[音频下载失败] " + diagnose_audio(audio_out, platform))

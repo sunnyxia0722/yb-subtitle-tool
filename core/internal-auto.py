@@ -263,32 +263,32 @@ def try_engine(script, label, extra_args=None, env=None, tag=""):
 
 def cleanup_stale():
     """启动时的静默清理：只碰工具自己的临时区，绝不碰用户的输入/输出/Cookie。
-    规则：① 未完成的下载碎片(.part/.ytdl)一律删；② 完整音频超过7天没动过才删；
-          ③ 最近的完整音频保留（尊重"失败保留供排查"的约定）。全程静默，出错也不打断。"""
+    音频是中间产物、用完即删；这里只清历史遗留的下载碎片/中间字幕与超过7天的临时文件，
+    并顺手移除旧版遗留的空「音频」目录（非空则不动）。全程静默，出错也不打断。"""
     tmp_root = os.path.join(BASE, "运行环境", "_tmp")
-    audio_dir = os.path.join(tmp_root, "音频")
     now = time.time()
     week = 7 * 24 * 3600
     removed = 0
-    for folder in (tmp_root, audio_dir):
-        if not os.path.isdir(folder):
-            continue
-        for name in os.listdir(folder):
-            p = os.path.join(folder, name)
+    if os.path.isdir(tmp_root):
+        for name in os.listdir(tmp_root):
+            p = os.path.join(tmp_root, name)
             if not os.path.isfile(p):
                 continue
             stale_ext = name.endswith((".part", ".ytdl", ".srt", ".vtt", ".ass", ".json3"))
             try:
-                age = now - os.stat(p).st_mtime
+                old = (now - os.stat(p).st_mtime) > week
             except Exception:
-                age = 0
-            old = age > week
+                old = False
             if stale_ext or old:
                 try:
                     os.remove(p)
                     removed += 1
                 except Exception:
                     pass
+    try:
+        os.rmdir(os.path.join(tmp_root, "音频"))  # 仅当是空目录时才会成功
+    except OSError:
+        pass
     return removed
 
 

@@ -2435,22 +2435,9 @@ class App:
                  highlightthickness=1, highlightbackground=C["border"]).pack(side="left", fill="x", expand=True, ipady=6)
         btn(r, "保存", self.save_proxy).pack(side="left", padx=(8, 0))
 
-        self.keep_audio_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(inner2, text="保留临时音频（默认关闭：识别成功后立即清理，不占空间）",
-                       variable=self.keep_audio_var, command=self.save_keep_audio,
-                       bg=C["card"], fg=C["text"], activebackground=C["card"],
-                       selectcolor="#FFFFFF", font=(FONT, 9), anchor="w",
-                       cursor="hand2").pack(anchor="w", pady=(14, 0))
-
     def refresh_settings(self):
         cfg = load_config()
         self.proxy_var.set(cfg.get("proxy", ""))
-        self.keep_audio_var.set(bool(cfg.get("keep_audio")))
-
-    def save_keep_audio(self):
-        cfg = load_config()
-        cfg["keep_audio"] = bool(self.keep_audio_var.get())
-        save_config(cfg)
         try:
             out = subprocess.check_output([PY, "-m", "yt_dlp", "--version"],
                                           stderr=subprocess.STDOUT, timeout=10)
