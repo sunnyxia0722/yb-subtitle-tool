@@ -31,6 +31,11 @@ _spec = importlib.util.spec_from_file_location("yb_auto", os.path.join(CORE, "in
 auto = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(auto)
 
+# CDP 一键读取 Cookie（纯标准库，不装插件、不碰 App-Bound Encryption）
+_spec_cdp = importlib.util.spec_from_file_location("yb_cdp", os.path.join(CORE, "internal-cdp.py"))
+cdp = importlib.util.module_from_spec(_spec_cdp)
+_spec_cdp.loader.exec_module(cdp)
+
 # 外部歌词对齐入口（集中配置，失效时改一行）
 LYRIC_LINKS = [
     ("Lyrics Aligner", "主推 · 有 GitHub 源 · 浏览器本地跑不上传 · 需代理",
@@ -199,6 +204,8 @@ class App:
         self.running = False          # 当前有子进程在跑
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
+        self.cdp_running = False      # CDP 一键读取等待登录中
+        self.cdp_cancel = threading.Event()
         self.mode = "idle"
         self.current_page = "抓字幕"
         self.last_result = None
@@ -751,6 +758,8 @@ class App:
                 return
             if self.running:
                 auto.stop()
+        if self.cdp_running:
+            self.cdp_cancel.set()
         self.root.destroy()
 
     # ---------- 结果栏 ----------
@@ -894,6 +903,17 @@ class App:
                         self._set_cookie_status(self.cookie_status, ok, msg)
                     if ok:
                         self._after_cookie_installed("界面导入")
+                elif item[0] == "cdp_status":
+                    kind, ok, msg = item[1]
+                    if kind == "progress":
+                        self._set_cookie_status(self.cdp_status, True, msg)
+                    else:
+                        self.cdp_running = False
+                        self.btn_cdp_login.configure(state="normal")
+                        self.btn_cdp_cancel.configure(state="disabled")
+                        self._set_cookie_status(self.cdp_status, ok, msg)
+                        if ok:
+                            self._after_cookie_installed("CDP 一键读取")
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
@@ -928,35 +948,39 @@ class App:
         card1.pack_card(fill="x", pady=(0, 12))
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
-        label(c1, "方式一 · 尝试直接读取浏览器 Cookie", 11, True).pack(anchor="w")
-        label(c1, "Firefox 可直接读取；Chrome / Edge 127+ 启用了应用绑定加密（v20），yt-dlp 官方无法解密，"
-                  "这类浏览器请用下方方式二导出（一次配好长期可用）。",
+        label(c1, "方式一 · 一键读取 Cookie（无需插件，推荐）", 11, True).pack(anchor="w")
+        label(c1, "点按钮会打开一个独立的 Chrome / Edge 登录窗口（不碰你日常浏览器、不装插件、不用改加密设置）。"
+                  "在里面登录一次 YouTube，登录成功会自动保存 Cookie 并关闭窗口，一次配好长期可用。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 10))
         r1 = tk.Frame(c1, bg=C["card"])
         r1.pack(fill="x")
-        self.browser_var = tk.StringVar(value="Chrome")
-        om = tk.OptionMenu(r1, self.browser_var, *[b[0] for b in BROWSER_CHOICES])
+        self.cdp_browser_var = tk.StringVar(value="Chrome")
+        om = tk.OptionMenu(r1, self.cdp_browser_var, "Chrome", "Edge")
         om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
                      highlightthickness=1, highlightbackground=C["border"])
         om.pack(side="left")
-        self.btn_browser_import = btn(r1, "读取并保存 Cookie", self.on_browser_import)
-        self.btn_browser_import.pack(side="left", padx=(8, 0))
-        self.browser_status = label(c1, "", 9, color=C["muted"], wraplength=820)
-        self.browser_status.pack(anchor="w", pady=(8, 0))
+        self.btn_cdp_login = btn(r1, "一键登录并自动保存 Cookie", self.on_cdp_login)
+        self.btn_cdp_login.pack(side="left", padx=(8, 0))
+        self.btn_cdp_cancel = btn(r1, "取消", self.cancel_cdp_login, primary=False)
+        self.btn_cdp_cancel.configure(state="disabled", fg=C["bad"], highlightbackground=C["bad"])
+        self.btn_cdp_cancel.pack(side="left", padx=(8, 0))
+        self.cdp_status = label(c1, "提示：登录成功后会自动保存 Cookie 并关闭登录窗口，无需手动操作。",
+                                9, color=C["muted"], wraplength=820)
+        self.cdp_status.pack(anchor="w", pady=(8, 0))
 
         card2 = Card(inner)
         card2.pack_card(fill="x", pady=(0, 12))
         c2 = tk.Frame(card2, padx=18, pady=14)
         c2.pack(fill="x")
-        label(c2, "方式二 · 扩展导出 cookies.txt（Chrome / Edge 推荐）", 11, True).pack(anchor="w")
-        label(c2, "装一次扩展导出，之后粘贴全文、选文件或点「从下载文件夹读取」即可，自动校验并替换旧 Cookie。",
+        label(c2, "方式二 · 备用：导入 cookies.txt（方式一不可用时）", 11, True).pack(anchor="w")
+        label(c2, "用扩展导出一次 cookies.txt 后，粘贴全文、选文件或点「从下载文件夹读取」，自动校验并替换旧 Cookie。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         r2 = tk.Frame(c2, bg=C["card"])
         r2.pack(fill="x", pady=(0, 8))
         btn(r2, "从下载文件夹读取", self.on_pick_download_cookie, primary=False).pack(side="left")
         btn(r2, "选择 cookies.txt 文件", self.on_pick_cookie_file, primary=False).pack(side="left", padx=(8, 0))
         btn(r2, "清空", self.clear_cookie_text, primary=False).pack(side="left", padx=(8, 0))
-        self.cookie_text = tk.Text(c2, height=7, font=("Consolas", 9), relief="flat", bg="#F8FAFC",
+        self.cookie_text = tk.Text(c2, height=4, font=("Consolas", 9), relief="flat", bg="#F8FAFC",
                                    fg=C["text"], wrap="none", highlightthickness=1,
                                    highlightbackground=C["border"])
         sb = tk.Scrollbar(c2, command=self.cookie_text.yview, width=10)
@@ -973,11 +997,19 @@ class App:
         card3.pack_card(fill="x", pady=(0, 16))
         c3 = tk.Frame(card3, padx=18, pady=14)
         c3.pack(fill="x")
-        label(c3, "还没有 Cookie 文件？", 11, True).pack(anchor="w")
+        label(c3, "其他方式", 11, True).pack(anchor="w")
+        rb = tk.Frame(c3, bg=C["card"])
+        rb.pack(fill="x", pady=(6, 0))
+        label(rb, "Firefox 不受应用绑定加密影响，可直接读取：", 9, color=C["muted"]).pack(side="left")
+        self.btn_browser_import = btn(rb, "读取 Firefox Cookie", self.on_browser_import, primary=False)
+        self.btn_browser_import.pack(side="left", padx=(8, 0))
+        self.browser_status = label(c3, "", 9, color=C["muted"], wraplength=820)
+        self.browser_status.pack(anchor="w", pady=(6, 0))
+        label(c3, "手动导出 cookies.txt 的步骤（仅当方式一、Firefox 都不可用时）：", 9, color=C["muted"]).pack(anchor="w", pady=(10, 0))
         for step in (
             "1. 浏览器装扩展「Get cookies.txt LOCALLY」，并登录 YouTube",
             "2. 打开 youtube.com/robots.txt，点扩展选 Netscape 格式导出",
-            "3. 回到本页：粘贴进上方文本框点「保存 Cookie」，或点「选择 cookies.txt 文件」",
+            "3. 回到本页：粘贴进方式二文本框点「保存 Cookie」，或点「选择 cookies.txt 文件」",
         ):
             label(c3, step, 9, color=C["muted"]).pack(anchor="w", pady=(5, 0))
         r3 = tk.Frame(c3, bg=C["card"])
@@ -1016,24 +1048,61 @@ class App:
         low = out.lower()
         if "could not copy" in low and "cookie database" in low:
             return ("浏览器正开着、锁住了 Cookie 数据库（yt-dlp #7271）。完全关闭该浏览器后重试；"
-                    "但 Chrome/Edge 127+ 另有应用绑定加密，关掉也常解不开，建议直接用方式二导出。")
+                    "Chrome/Edge 127+ 另有应用绑定加密，建议直接用方式一「一键登录并自动保存 Cookie」。")
         if "failed to decrypt with dpapi" in low or "dpapi" in low or "decrypt" in low:
             return ("这是 Chrome/Edge 127+ 的 App-Bound Encryption（v20）保护：登录 Cookie 密钥绑定浏览器自身，"
                     "yt-dlp 官方已明确不支持（yt-dlp #10927 / #15401），不是本工具故障。"
-                    "请用方式二：装扩展导出 cookies.txt 后点「从下载文件夹读取」或粘贴，一次配好长期可用。")
+                    "请用方式一「一键登录并自动保存 Cookie」，无需插件、无需解密。")
         if "could not find" in low and "cookies database" in low:
-            return "没找到该浏览器的 Cookie 数据库：可能没装这个浏览器或没登录过，换一个或直接用方式二。"
+            return "没找到 Firefox 的 Cookie 数据库：可能没装 Firefox 或没登录过，请用方式一一键读取。"
         if "no cookies" in low or "not logged" in low:
             return "没读到已登录的 YouTube Cookie，请先在该浏览器登录 YouTube 再试。"
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        return (lines[-1][:140] if lines else "未知错误，请改用方式二导入。")
+        return (lines[-1][:140] if lines else "未知错误，请用方式一一键读取或方式二导入。")
+
+    def on_cdp_login(self):
+        """方式一：独立 profile 浏览器 + CDP 自动读取登录态，无需插件、无需解密。"""
+        if self.cdp_running or self.running:
+            return
+        key = "edge" if self.cdp_browser_var.get() == "Edge" else "chrome"
+        self.cdp_running = True
+        self.cdp_cancel.clear()
+        self.btn_cdp_login.configure(state="disabled")
+        self.btn_cdp_cancel.configure(state="normal")
+        self._set_cookie_status(self.cdp_status, True, "正在打开独立的浏览器登录窗口...")
+
+        def progress(msg):
+            self.q.put(("cdp_status", ("progress", True, msg)))
+
+        def worker():
+            profile = os.path.join(BASE, "运行环境", "_tmp", "yt-login-profile-" + key)
+            ok, text_or_msg = cdp.export_once(
+                key, profile, progress=progress,
+                cancel=self.cdp_cancel.is_set, timeout=600)
+            if not ok:
+                self.q.put(("cdp_status", ("done", False, text_or_msg)))
+                return
+            ok2, msg2 = auto.install_cookie_text(text_or_msg, "youtube")
+            if ok2:
+                self.q.put(("cdp_status", ("done", True,
+                                           "已一键读取并保存 YouTube Cookie，登录窗口已自动关闭，可直接使用。")))
+            else:
+                self.q.put(("cdp_status", ("done", False, "读取成功但保存失败：" + msg2)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def cancel_cdp_login(self):
+        if not self.cdp_running:
+            return
+        self.cdp_cancel.set()
+        self._set_cookie_status(self.cdp_status, False, "正在取消并关闭登录窗口...")
 
     def on_browser_import(self):
         if self.running:
             return
-        browser = dict(BROWSER_CHOICES).get(self.browser_var.get(), "chrome")
+        browser = "firefox"
         self.btn_browser_import.configure(state="disabled")
-        self.browser_status.configure(text="正在读取 %s Cookie..." % self.browser_var.get(), fg=C["muted"])
+        self.browser_status.configure(text="正在读取 Firefox Cookie...", fg=C["muted"])
         tmp = os.path.join(BASE, "运行环境", "_tmp", "browser_cookies_export.txt")
         os.makedirs(os.path.dirname(tmp), exist_ok=True)
 
