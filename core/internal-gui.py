@@ -15,7 +15,7 @@ import threading
 import subprocess
 import webbrowser
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import messagebox, filedialog
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.path.dirname(os.path.abspath(__file__))
@@ -23,6 +23,7 @@ PY = sys.executable
 OUT_DIR = os.path.join(BASE, "输出")
 COOKIE_DIR = os.path.join(BASE, "Cookie")
 CONFIG_FILE = os.path.join(BASE, "配置.json")
+QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 
 # 加载总控模块（文件名带连字符，须用 importlib）
 import importlib.util
@@ -49,7 +50,7 @@ C = {
     "text": "#1E293B", "muted": "#64748B", "primary": "#2563EB",
     "primary_hover": "#1D4ED8", "ok": "#16A34A", "ok_bg": "#DCFCE7",
     "bad": "#DC2626", "bad_bg": "#FEE2E2", "warn": "#B45309", "warn_bg": "#FEF3C7",
-    "log_bg": "#0F172A", "log_fg": "#E2E8F0",
+    "log_bg": "#0F172A", "log_fg": "#E2E8F0", "run_bg": "#DBEAFE", "run_fg": "#1D4ED8",
 }
 FONT = "Microsoft YaHei UI"
 
@@ -154,15 +155,16 @@ class Card(tk.Frame):
         return self.cv
 
 
-def btn(master, text, cmd, primary=True, state="normal"):
+def btn(master, text, cmd, primary=True, state="normal", small=False):
     return tk.Button(
         master, text=text, command=cmd, state=state,
-        font=(FONT, 10, "bold" if primary else "normal"),
+        font=(FONT, 8 if small else 10, "bold" if primary else "normal"),
         bg=C["primary"] if primary else "#FFFFFF",
         fg="#FFFFFF" if primary else C["text"],
         activebackground=C["primary_hover"] if primary else "#EFF6FF",
         activeforeground="#FFFFFF" if primary else C["primary"],
-        relief="flat", bd=0, cursor="hand2", padx=16, pady=8,
+        relief="flat", bd=0, cursor="hand2",
+        padx=6 if small else 16, pady=3 if small else 8,
         highlightthickness=1, highlightbackground=C["border"] if not primary else C["primary"],
     )
 
@@ -191,15 +193,23 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("YB Scribe · YouTube / B站 字幕与文案提取")
-        self.root.geometry("1060x700")
-        self.root.minsize(900, 600)
+        self.root.geometry("1060x780")
+        self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
-        self.running = False
-        self.mode = "idle"      # idle / no_cookie / has_cookie / cookie_failed / bili_failed
+        self.running = False          # 当前有子进程在跑
+        self.queue_running = False    # 队列调度器已启动（含任务间隙）
+        self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
+        self.mode = "idle"
         self.current_page = "抓字幕"
         self.last_result = None
         self.pages = {}
-        self.q = queue.Queue()  # 后台线程 → 主线程，所有 tkinter 操作只在主线程做
+        self.q = queue.Queue()        # 后台线程 → 主线程，所有 tkinter 操作只在主线程做
+
+        # 队列完全由主线程维护；后台线程只回传单条执行结果
+        self.tasks = []
+        self.retry_modes = {}         # task_id -> "asr" / "free"
+        self._task_seq = 0
+        self.url_var = tk.StringVar()  # 当前正在处理的链接（用于状态显示与诊断）
 
         self._build_shell()
         self._build_page_grab()
@@ -207,10 +217,10 @@ class App:
         self._build_page_history()
         self._build_page_lyrics()
         self._build_page_settings()
-        self.url_var.trace_add("write", lambda *a: self._sync_mode_from_state())
         self.show_page("抓字幕")
         self._sync_mode_from_state()
         self._load_last_result()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(80, self._poll)
 
     # ---------- 主框架 ----------
@@ -270,89 +280,480 @@ class App:
         self.pages[key] = f
         return f
 
-    # ---------- 页 1：一键抓字幕 ----------
+    # ---------- 页 1：批量抓字幕 + 任务队列 ----------
     def _build_page_grab(self):
-        p = self._page("抓字幕")
+        p = scrollable(self._page("抓字幕"))
         head = tk.Frame(p, bg=C["bg"])
         head.pack(fill="x")
-        tk.Label(head, text="一键抓字幕", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(head, text="优先直取平台现成字幕（几秒出稿）；无字幕时最后才降级到本地音频转写。",
-                 font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 14))
+        tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(head, text="一行一个链接，最多同时排 10 个；串行逐条出稿，运行中也能继续追加。结果永久保存在包内「输出」。",
+                 font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
+        # 卡片 1：批量输入 + 操作
         card = Card(p)
-        card.pack_card(fill="x", pady=(0, 14))
-        inner = tk.Frame(card, padx=18, pady=16)
+        card.pack_card(fill="x", pady=(0, 12))
+        inner = tk.Frame(card, padx=18, pady=14)
         inner.pack(fill="x")
 
-        row = tk.Frame(inner, bg=C["card"])
-        row.pack(fill="x")
-        label(row, "视频链接", 10, True).pack(anchor="w")
-        entry_row = tk.Frame(row, bg=C["card"])
-        entry_row.pack(fill="x", pady=(8, 0))
-        self.url_var = tk.StringVar(value=auto.read_link())
-        self.url_entry = tk.Entry(entry_row, textvariable=self.url_var, font=(FONT, 10),
-                                  relief="flat", bg="#F8FAFC", fg=C["text"],
-                                  highlightthickness=1, highlightbackground=C["border"])
-        self.url_entry.pack(side="left", fill="x", expand=True, ipady=7)
-        btn(entry_row, "从链接文件读取", self.load_link_from_file, primary=False, state="normal").pack(side="left", padx=(8, 0))
+        label(inner, "视频链接（一行一个，支持 YouTube / B站）", 10, True).pack(anchor="w")
+        ir = tk.Frame(inner, bg=C["card"])
+        ir.pack(fill="x", pady=(6, 0))
+        self.link_input = tk.Text(ir, height=2, font=(FONT, 10), relief="flat", bg="#F8FAFC",
+                                  fg=C["text"], wrap="word", highlightthickness=1,
+                                  highlightbackground=C["border"])
+        self.link_input.pack(side="left", fill="x", expand=True, ipady=4)
+        sb = tk.Scrollbar(ir, command=self.link_input.yview, width=10)
+        self.link_input.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.link_input.bind("<Control-Return>", lambda e: self.on_start())
 
         # 状态徽章 + 提示
         self.status_row = tk.Frame(inner, bg=C["card"])
-        self.status_row.pack(fill="x", pady=(12, 0))
+        self.status_row.pack(fill="x", pady=(10, 0))
         self.cookie_badge = tk.Label(self.status_row, text="", font=(FONT, 9, "bold"),
                                      bg=C["card"], fg=C["muted"], padx=10, pady=4)
         self.cookie_badge.pack(side="left")
         self.guide_label = label(self.status_row, "", 9, color=C["muted"])
         self.guide_label.pack(side="left", padx=10)
 
-        # 操作按钮区（按 Cookie 状态切换，精确对应命令行状态机）
         self.action_row = tk.Frame(inner, bg=C["card"])
-        self.action_row.pack(fill="x", pady=(14, 0))
-        self.btn_start = btn(self.action_row, "开始抓取", self.on_start)
-        self.btn_start.pack(side="left")
-        self.btn_free = btn(self.action_row, "免 Cookie 免费试", self.on_try_free, primary=False)
-        self.btn_asr = btn(self.action_row, "下载音频转文字（最后手段）", self.on_try_asr, primary=False)
-        self.btn_stop = btn(self.action_row, "停止", self.on_stop, primary=False)
+        self.action_row.pack(fill="x", pady=(12, 0))
+        main_actions = tk.Frame(self.action_row, bg=C["card"])
+        main_actions.pack(side="left")
+        aux_actions = tk.Frame(self.action_row, bg=C["card"])
+        aux_actions.pack(side="right")
+        self.btn_start = btn(main_actions, "开始队列", self.on_start)
+        self.btn_cookie_goto = btn(main_actions, "去 Cookie 设置",
+                                   lambda: self.show_page("Cookie"), primary=False)
+        self.btn_stop = btn(main_actions, "停止", self.on_stop, primary=False)
         self.btn_stop.configure(fg=C["bad"], highlightbackground=C["bad"])
+        btn(aux_actions, "清空输入", lambda: self.link_input.delete("1.0", "end"),
+            primary=False).pack(side="right")
+        btn(aux_actions, "从链接文件导入", self.load_link_from_file, primary=False).pack(side="right", padx=(8, 0))
+        btn(aux_actions, "加入队列", self.on_add_links, primary=False).pack(side="right", padx=(8, 0))
 
-        # 本次结果卡片：抓完不自动弹窗，随时在这里打开 / 复制 / 定位
+        # 卡片 2：任务队列
+        qcard = Card(p)
+        self.queue_card = qcard
+        qcard.pack_card(fill="x", pady=(0, 12))
+        qinner = tk.Frame(qcard, padx=18, pady=12)
+        qinner.pack(fill="x")
+        qtop = tk.Frame(qinner, bg=C["card"])
+        qtop.pack(fill="x")
+        label(qtop, "任务队列", 10, True, C["primary"]).pack(side="left")
+        self.queue_stats = label(qtop, "", 9, color=C["muted"])
+        self.queue_stats.pack(side="left", padx=12)
+        self.btn_retry_failed = btn(qtop, "重试失败项", self.retry_failed, primary=False, small=True)
+        btn(qtop, "清空已完成", self.clear_finished, primary=False, small=True).pack(side="right", padx=(6, 0))
+        self.btn_clear_queue = btn(qtop, "清空队列", self.clear_queue, primary=False, small=True)
+        self.btn_clear_queue.pack(side="right", padx=(6, 0))
+        self.btn_retry_failed.pack(side="right", padx=(6, 0))
+
+        # 固定高度滚动列表：每行含序号/平台/链接/状态/结果或原因/操作
+        lf = tk.Frame(qinner, bg="#F8FAFC", highlightthickness=1, highlightbackground=C["border"])
+        lf.pack(fill="x", pady=(10, 0))
+        canvas = tk.Canvas(lf, height=150, bg="#F8FAFC", highlightthickness=0, bd=0)
+        qsb = tk.Scrollbar(lf, command=canvas.yview, width=10)
+        canvas.configure(yscrollcommand=qsb.set)
+        qsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="x", expand=True)
+        self.queue_rows = tk.Frame(canvas, bg="#F8FAFC")
+        win = canvas.create_window((0, 0), window=self.queue_rows, anchor="nw")
+        self.queue_rows.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        self._refresh_queue_view()
+
+        # 卡片 3：本次结果（抓完不自动弹窗，随时在这里打开 / 复制 / 定位）
         self.result_card = Card(p)
-        self.result_card.pack_card(fill="x", pady=(0, 14))
+        self.result_card.pack_card(fill="x", pady=(0, 12))
         self.result_card.cv.pack_forget()   # 有结果时再显示
         rinner = tk.Frame(self.result_card, padx=18, pady=12)
         rinner.pack(fill="x")
         rtop = tk.Frame(rinner, bg=C["card"])
         rtop.pack(fill="x")
         label(rtop, "本次文字稿", 10, True, C["primary"]).pack(side="left")
-        btn(rtop, "查看文字稿", self.open_last_result, primary=False).pack(side="right")
-        btn(rtop, "复制全文", self.copy_last_result, primary=False).pack(side="right", padx=(0, 8))
-        btn(rtop, "打开输出文件夹", lambda: open_folder(OUT_DIR), primary=False).pack(side="right", padx=(0, 8))
+        btn(rtop, "查看文字稿", self.open_last_result, primary=False, small=True).pack(side="right")
+        btn(rtop, "复制全文", self.copy_last_result, primary=False, small=True).pack(side="right", padx=(0, 6))
+        btn(rtop, "打开输出文件夹", lambda: open_folder(OUT_DIR), primary=False, small=True).pack(side="right", padx=(0, 6))
         self.result_path_var = tk.StringVar()
         tk.Label(rinner, textvariable=self.result_path_var, font=(FONT, 9),
                  bg=C["card"], fg=C["muted"], anchor="w", justify="left",
                  wraplength=780).pack(anchor="w", pady=(8, 0))
 
-        # 实时日志卡片
+        # 卡片 4：实时日志
         log_card = Card(p)
         self.log_card = log_card
         log_card.pack_card(fill="both", expand=True)
         linner = tk.Frame(log_card, padx=18, pady=14)
         linner.pack(fill="both", expand=True)
         tk.Label(linner, text="运行日志", font=(FONT, 10, "bold"), bg=C["card"], fg=C["text"]).pack(anchor="w", pady=(0, 8))
-        lf = tk.Frame(linner, bg=C["log_bg"])
-        lf.pack(fill="both", expand=True)
-        self.log = tk.Text(lf, bg=C["log_bg"], fg=C["log_fg"], font=("Consolas", 9),
+        lf2 = tk.Frame(linner, bg=C["log_bg"])
+        lf2.pack(fill="both", expand=True)
+        self.log = tk.Text(lf2, height=6, bg=C["log_bg"], fg=C["log_fg"], font=("Consolas", 9),
                            relief="flat", bd=0, wrap="word", state="disabled",
                            insertbackground=C["log_fg"])
-        sb = tk.Scrollbar(lf, command=self.log.yview, width=10)
-        self.log.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        sb2 = tk.Scrollbar(lf2, command=self.log.yview, width=10)
+        self.log.configure(yscrollcommand=sb2.set)
+        sb2.pack(side="right", fill="y")
         self.log.pack(side="left", fill="both", expand=True, padx=10, pady=8)
-        self.push_log("欢迎使用 YB Scribe。粘贴链接后点「开始抓取」，日志会实时显示在这里。\n")
+        self.push_log("欢迎使用 YB Scribe。一行一个链接，点「开始队列」批量出稿；运行中也可继续添加链接。\n")
+
+    # ---------- 队列数据与视图 ----------
+    def _next_id(self):
+        self._task_seq += 1
+        return self._task_seq
+
+    @staticmethod
+    def _short_url(url):
+        # 保留视频 ID（?v=xxx / BVxxx / youtu.be/xxx），只去掉 & 后的追踪参数
+        base = url.split("&")[0].replace("https://", "").replace("http://", "")
+        return base if len(base) <= 54 else base[:51] + "..."
+
+    @staticmethod
+    def _status_text(status):
+        return {"waiting": "等待中", "running": "进行中", "done": "成功",
+                "failed": "失败", "canceled": "已取消"}.get(status, status)
+
+    @staticmethod
+    def _status_colors(status):
+        return {"waiting": (C["warn_bg"], C["warn"]),
+                "running": (C["run_bg"], C["run_fg"]),
+                "done": (C["ok_bg"], C["ok"]),
+                "failed": (C["bad_bg"], C["bad"]),
+                "canceled": ("#F1F5F9", C["muted"])}.get(status, ("#F1F5F9", C["muted"]))
+
+    def add_links_from_text(self, text, clear=True):
+        """解析多行链接并加入队尾；未完成上限 QUEUE_LIMIT，重复/非法链接跳过。"""
+        urls = []
+        for ln in text.splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            for u in re.split(r"[\s,，;；]+", ln):
+                u = u.strip().strip('"').strip("'").strip()
+                if u:
+                    urls.append(u)
+        if not urls:
+            return 0
+        active = sum(1 for t in self.tasks if t["status"] in ("waiting", "running"))
+        room = max(0, QUEUE_LIMIT - active)
+        seen = {t["url"] for t in self.tasks if t["status"] in ("waiting", "running")}
+        accepted, invalid = [], []
+        for u in urls:
+            plat = auto.platform_of(u)
+            if not plat:
+                invalid.append(u)
+                continue
+            if u in seen:
+                continue
+            if len(accepted) >= room:
+                break
+            accepted.append((u, plat))
+            seen.add(u)
+        for u, plat in accepted:
+            self.tasks.append({"id": self._next_id(), "url": u, "plat": plat,
+                               "status": "waiting", "result": None, "error": ""})
+        if clear:
+            self.link_input.delete("1.0", "end")
+        msgs = []
+        if accepted:
+            msgs.append("加入 %d 条" % len(accepted))
+        if invalid:
+            msgs.append("忽略 %d 条不支持的链接（仅 YouTube / B站）" % len(invalid))
+        ignored_limit = sum(1 for u in urls if auto.platform_of(u)) - len(accepted)
+        if ignored_limit > 0 and room < sum(1 for u in urls if auto.platform_of(u)):
+            msgs.append("已达 %d 条上限，其余未加入" % QUEUE_LIMIT)
+        if msgs:
+            self.push_log("\n[队列] %s。\n" % "；".join(msgs))
+        self._refresh_queue_view()
+        return len(accepted)
+
+    def on_add_links(self):
+        self.add_links_from_text(self.link_input.get("1.0", "end"))
 
     def load_link_from_file(self):
-        self.url_var.set(auto.read_link())
+        link = auto.read_link()
+        if link:
+            self.link_input.insert("1.0", link + "\n")
+            self.push_log("\n[导入] 已从「步骤1：输入链接.txt」读取链接。\n")
 
+    def _refresh_queue_view(self):
+        for w in self.queue_rows.winfo_children():
+            w.destroy()
+        active = sum(1 for t in self.tasks if t["status"] in ("waiting", "running"))
+        done = sum(1 for t in self.tasks if t["status"] == "done")
+        failed = sum(1 for t in self.tasks if t["status"] == "failed")
+        waiting = sum(1 for t in self.tasks if t["status"] == "waiting")
+        self.queue_stats.configure(
+            text="共 %d 条 · 等待 %d · 成功 %d · 失败 %d · 待处理 %d/%d" %
+                 (len(self.tasks), waiting, done, failed, active, QUEUE_LIMIT))
+
+        if not self.tasks:
+            label(self.queue_rows, "  队列为空：在上方粘贴链接，一行一个，然后点「开始队列」。",
+                  9, color=C["muted"]).pack(anchor="w", pady=12, padx=8)
+        else:
+            waiting_ids = [t["id"] for t in self.tasks if t["status"] == "waiting"]
+            for idx, t in enumerate(self.tasks, 1):
+                self._build_task_row(idx, t, waiting_ids)
+
+        busy = (self.running or self.queue_running)
+        self.btn_retry_failed.configure(state="normal" if failed else "disabled")
+        self.btn_clear_queue.configure(state="normal" if (self.tasks and not busy) else "disabled")
+
+    def _build_task_row(self, idx, t, waiting_ids):
+        detail = os.path.basename(t["result"]) if t["result"] else (t["error"] or "")
+        row = tk.Frame(self.queue_rows, bg="#FFFFFF" if idx % 2 else "#F8FAFC",
+                       height=46 if detail else 32)
+        row.pack(fill="x", padx=4, pady=2)
+        row.pack_propagate(False)
+        bg = row.cget("bg")
+        tk.Label(row, text="%02d" % idx, font=("Consolas", 9), bg=bg, fg=C["muted"], width=3).pack(side="left")
+        pname = "YT" if t["plat"] == "youtube" else ("B站" if t["plat"] == "bilibili" else "?")
+        tk.Label(row, text=pname, font=(FONT, 8, "bold"), bg=bg,
+                 fg=C["bad"] if pname == "YT" else C["primary"], width=3).pack(side="left", padx=(0, 6))
+        info = tk.Frame(row, bg=bg)
+        info.pack(side="left", fill="x", expand=True)
+        tk.Label(info, text=self._short_url(t["url"]), font=(FONT, 9), bg=bg,
+                 fg=C["text"], anchor="w").pack(anchor="w")
+        if detail:
+            tk.Label(info, text=detail[:110], font=(FONT, 8), bg=bg,
+                     fg=C["ok"] if t["status"] == "done" else C["bad"],
+                     anchor="w").pack(anchor="w")
+        bgc, fgc = self._status_colors(t["status"])
+        tk.Label(row, text=self._status_text(t["status"]), font=(FONT, 8, "bold"),
+                 bg=bgc, fg=fgc, padx=7, pady=2, width=7).pack(side="left", padx=(4, 6))
+
+        ops = tk.Frame(row, bg=bg)
+        ops.pack(side="right", padx=(0, 6))
+        st = t["status"]
+        if st == "waiting":
+            pos = waiting_ids.index(t["id"])
+            btn(ops, "▲", lambda tid=t["id"]: self.move_task(tid, -1),
+                primary=False, state="normal" if pos > 0 else "disabled", small=True).pack(side="left", padx=1)
+            btn(ops, "▼", lambda tid=t["id"]: self.move_task(tid, 1),
+                primary=False, state="normal" if pos < len(waiting_ids) - 1 else "disabled", small=True).pack(side="left", padx=1)
+            btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
+                primary=False, small=True).pack(side="left", padx=1)
+        elif st == "done" and t["result"]:
+            btn(ops, "查看", lambda p=t["result"]: self.open_reader(p),
+                primary=False, small=True).pack(side="left", padx=1)
+            btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
+                primary=False, small=True).pack(side="left", padx=1)
+        elif st == "failed":
+            btn(ops, "重试", lambda tid=t["id"]: self.retry_task(tid, "normal"),
+                primary=False, small=True).pack(side="left", padx=1)
+            btn(ops, "音频", lambda tid=t["id"]: self.retry_task(tid, "asr"),
+                primary=False, small=True).pack(side="left", padx=1)
+            btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
+                primary=False, small=True).pack(side="left", padx=1)
+        elif st == "canceled":
+            btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
+                primary=False, small=True).pack(side="left", padx=1)
+
+    def move_task(self, tid, direction):
+        """只在 waiting 子序列内调整顺序；进行中的任务固定在队首，不可被挪动、也不可被插队。"""
+        i = next((k for k, t in enumerate(self.tasks) if t["id"] == tid), -1)
+        if i < 0 or self.tasks[i]["status"] != "waiting":
+            return
+        j = i + direction
+        if 0 <= j < len(self.tasks) and self.tasks[j]["status"] == "waiting":
+            self.tasks[i], self.tasks[j] = self.tasks[j], self.tasks[i]
+            self._refresh_queue_view()
+
+    def remove_task(self, tid):
+        t = next((x for x in self.tasks if x["id"] == tid), None)
+        if not t:
+            return
+        if t["status"] == "running":
+            messagebox.showinfo("正在运行", "这条正在处理中，请先点「停止」再移除。")
+            return
+        self.tasks = [x for x in self.tasks if x["id"] != tid]
+        self._refresh_queue_view()
+
+    def retry_task(self, tid, mode="normal"):
+        t = next((x for x in self.tasks if x["id"] == tid), None)
+        if not t or t["status"] == "running":
+            return
+        t["status"] = "waiting"
+        t["error"] = ""
+        t["result"] = None
+        if mode != "normal":
+            self.retry_modes[tid] = mode
+        else:
+            self.retry_modes.pop(tid, None)
+        self._refresh_queue_view()
+        self._schedule_queue()
+
+    def retry_failed(self):
+        n = 0
+        for t in self.tasks:
+            if t["status"] == "failed":
+                t["status"] = "waiting"
+                t["error"] = ""
+                t["result"] = None
+                n += 1
+        if n:
+            self.push_log("\n[队列] 重新加入 %d 条失败任务。\n" % n)
+            self._refresh_queue_view()
+            self._schedule_queue()
+
+    def clear_finished(self):
+        self.tasks = [t for t in self.tasks if t["status"] in ("waiting", "running")]
+        self._refresh_queue_view()
+
+    def clear_queue(self):
+        if self.running or self.queue_running:
+            messagebox.showinfo("正在运行", "请先点「停止」，再清空队列。")
+            return
+        self.tasks = []
+        self.retry_modes.clear()
+        self.cookie_gate = False
+        self._refresh_queue_view()
+        self._sync_mode_from_state()
+
+    # ---------- 队列调度（单后台线程，串行） ----------
+    def _steps_for(self, task):
+        mode = self.retry_modes.pop(task["id"], None)
+        if mode == "asr":
+            return [("方案 3：音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"])]
+        if mode == "free":
+            return [("方案 1：免 Cookie 直取字幕（快）", auto.ENGINE_A2, None)]
+        if task["plat"] == "bilibili":
+            return [("方案 1：B站字幕直取（免登录，不下载音频）", auto.ENGINE_B, None)]
+        return [("方案 1：带 Cookie 直抓字幕（快，不下载音频）", auto.ENGINE_A, ["--no-asr"])]
+
+    def _schedule_queue(self):
+        """主线程调用：空闲时启动下一条 waiting；缺 YouTube Cookie 时整队停在开工前。"""
+        if self.running or self.queue_running:
+            return
+        waiting = [t for t in self.tasks if t["status"] == "waiting"]
+        if not waiting:
+            self._finish_queue()
+            return
+        need_yt = any(t["plat"] == "youtube" for t in self.tasks if t["status"] in ("waiting", "running"))
+        ok, _, _ = auto.cookie_info("youtube")
+        if need_yt and not ok:
+            self.cookie_gate = True
+            self.queue_running = False
+            self._refresh_queue_view()
+            self.set_mode("no_cookie",
+                          "队列含 YouTube 链接但还没配 Cookie：先到「Cookie 设置」导入，回来点「已配好 Cookie，继续队列」")
+            self.push_log("\n[等待 Cookie] 为避免整队白撞，请先在「Cookie 设置」页导入 YouTube Cookie，回来点「已配好 Cookie，继续队列」。\n")
+            return
+
+        self.cookie_gate = False
+        task = waiting[0]
+        task["status"] = "running"
+        self.queue_running = True
+        self.running = True
+        self.url_var.set(task["url"])
+        auto.write_link(task["url"])
+        self._refresh_queue_view()
+        self.set_mode("has_cookie", "正在处理第 %s 条 · %s" % (task["id"], self._short_url(task["url"])))
+        self.push_log("\n[队列] 开始第 %s 条（%s）：%s\n" %
+                      (task["id"], "YouTube" if task["plat"] == "youtube" else "B站", task["url"]))
+
+        env = dict(os.environ)
+        env["YB_SCRIBE_NO_OPEN"] = "1"   # 禁止引擎自动弹输出文件夹，改由本页结果栏打开
+        steps = self._steps_for(task)
+        tid = task["id"]
+
+        def worker():
+            old = sys.stdout
+            sys.stdout = LogTee(self)
+            stopped = False
+            try:
+                for label_text, script, extra in steps:
+                    ok_run, result = auto.try_engine(script, label_text, extra_args=extra, env=env)
+                    if ok_run:
+                        self.q.put(("task_done", tid, True, result, False))
+                        return
+                    if auto._stop_requested:
+                        stopped = True
+                        break
+                self.q.put(("task_done", tid, False, None, stopped))
+            except Exception as e:
+                self.push_log("\n[界面异常] %s\n" % e)
+                self.q.put(("task_done", tid, False, None, False))
+            finally:
+                sys.stdout = old
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_task_done(self, tid, ok, result, stopped):
+        task = next((t for t in self.tasks if t["id"] == tid), None)
+        self.running = False
+        auto._stop_requested = False
+        self.url_var.set("")
+        if task:
+            if stopped:
+                task["status"] = "canceled"
+                task["error"] = "已停止"
+            elif ok:
+                task["status"] = "done"
+                task["result"] = result
+                self.set_last_result(result)
+                self.push_log("\n[完成] 第 %s 条文字稿：%s\n" % (tid, result))
+            else:
+                task["status"] = "failed"
+                hint = auto._diagnose_hint(task["plat"] or "youtube", "subs")
+                task["error"] = hint or "未抓到字幕，可重试或点「音频」走本地转写"
+                self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
+
+        if stopped:
+            for t in self.tasks:
+                if t["status"] == "waiting":
+                    t["status"] = "canceled"
+                    t["error"] = "已停止"
+            self.queue_running = False
+            self._refresh_queue_view()
+            self.push_log("\n[已停止] 当前任务已中止，剩余等待项已清空。\n")
+            self._sync_mode_from_state()
+            return
+
+        self._refresh_queue_view()
+        self.queue_running = False   # 让调度器重新进入，接下一条
+        self._schedule_queue()
+
+    def _finish_queue(self):
+        self.queue_running = False
+        self.running = False
+        done = sum(1 for t in self.tasks if t["status"] == "done")
+        failed = sum(1 for t in self.tasks if t["status"] == "failed")
+        if done or failed:
+            tail = "，可点「重试失败项」或单条「音频」兜底。" if failed else "，结果都在「输出」文件夹。"
+            self.push_log("\n[队列完成] 成功 %d 条，失败 %d 条%s\n" % (done, failed, tail))
+        self._refresh_queue_view()
+        self._sync_mode_from_state()
+
+    def on_start(self):
+        """点「开始队列」：输入区还有未加入的链接时自动入队，然后启动调度。"""
+        if self.running or self.queue_running:
+            return
+        pending = self.link_input.get("1.0", "end").strip()
+        if pending:
+            self.add_links_from_text(self.link_input.get("1.0", "end"))
+        if not any(t["status"] == "waiting" for t in self.tasks):
+            messagebox.showwarning("队列为空", "请先在上方输入视频链接（一行一个），点「加入队列」或直接点「开始队列」。")
+            return
+        self._schedule_queue()
+
+    def on_stop(self):
+        auto.stop()
+
+    def on_close(self):
+        pending = sum(1 for t in self.tasks if t["status"] in ("waiting", "running"))
+        if pending:
+            ok = messagebox.askyesno(
+                "还有未完成任务",
+                "还有 %d 条未处理，关闭后队列不会保留（已生成的稿子都在输出文件夹），确定退出吗？" % pending)
+            if not ok:
+                return
+            if self.running:
+                auto.stop()
+        self.root.destroy()
+
+    # ---------- 结果栏 ----------
     def _load_last_result(self):
         """启动时把最近一次文字稿挂到结果栏，重开软件也能随时打开。"""
         try:
@@ -366,14 +767,14 @@ class App:
     def set_last_result(self, path):
         self.last_result = path
         self.result_path_var.set("文件：%s" % path)
-        self.result_card.cv.pack(fill="x", pady=(0, 14), before=self.log_card.cv)
+        self.result_card.cv.pack(fill="x", pady=(0, 12), before=self.log_card.cv)
 
     def open_last_result(self):
         self.open_reader(self.last_result)
 
     def copy_last_result(self):
         if not self.last_result or not os.path.isfile(self.last_result):
-            messagebox.showinfo("没有文字稿", "还没有生成文字稿，先点「开始抓取」吧。")
+            messagebox.showinfo("没有文字稿", "还没有生成文字稿，先点「开始队列」吧。")
             return
         try:
             with open(self.last_result, "r", encoding="utf-8", errors="replace") as f:
@@ -431,62 +832,37 @@ class App:
         t.insert("1.0", txt)
         t.configure(state="disabled")
 
+    # ---------- 状态徽章 ----------
     def set_mode(self, mode, guide=""):
-        """按状态切换按钮可见性：
-        no_cookie  → 配好继续 / 免Cookie试（不提供音频）
-        has_cookie → 直接开始（带Cookie抓字幕）
-        cookie_failed / bili_failed → 配Cookie重试 / 音频（免Cookie永久禁用）
-        """
         self.mode = mode
-        for b in (self.btn_start, self.btn_free, self.btn_asr):
+        for b in (self.btn_start, self.btn_cookie_goto, self.btn_stop):
             b.pack_forget()
-        if self.running:
+        if self.cookie_gate:
+            self.btn_start.configure(text="已配好 Cookie，继续队列")
+            self.btn_start.pack(side="left")
+            self.btn_cookie_goto.pack(side="left", padx=(8, 0))
+        elif self.running or self.queue_running:
             self.btn_stop.pack(side="left")
-            return
-        if mode == "no_cookie":
-            self.btn_start.configure(text="已配好 Cookie，继续")
-            self.btn_start.pack(side="left")
-            self.btn_free.configure(text="暂不配，免 Cookie 免费试")
-            self.btn_free.pack(side="left", padx=(8, 0))
-        elif mode == "has_cookie":
-            plat = auto.platform_of(self.url_var.get().strip())
-            self.btn_start.configure(text="开始抓取（B站免登录，快）" if plat == "bilibili"
-                                     else "开始抓取（带 Cookie，快）")
-            self.btn_start.pack(side="left")
+            self.btn_start.configure(text="开始队列")
         else:
-            self.btn_start.configure(text="配好 Cookie 后重试")
+            self.btn_start.configure(text="开始队列")
             self.btn_start.pack(side="left")
-            self.btn_asr.configure(text="下载音频转文字（慢，建议先试上面）")
-            self.btn_asr.pack(side="left", padx=(8, 0))
         self.guide_label.configure(text=guide)
         self._paint_badge()
 
     def _paint_badge(self):
-        plat = auto.platform_of(self.url_var.get().strip())
-        if plat == "youtube":
-            ok, name, mtime = auto.cookie_info("youtube")
-            self.cookie_badge.configure(
-                text="● Cookie 已配置" if ok else "● Cookie 未配置",
-                bg=C["ok_bg"] if ok else C["bad_bg"], fg=C["ok"] if ok else C["bad"])
-        elif plat == "bilibili":
-            self.cookie_badge.configure(text="● B站免登录直取", bg=C["ok_bg"], fg=C["ok"])
-        else:
-            self.cookie_badge.configure(text="● 等待链接", bg=C["warn_bg"], fg=C["warn"])
+        ok, _, _ = auto.cookie_info("youtube")
+        self.cookie_badge.configure(
+            text="● YouTube Cookie 已配置" if ok else "● YouTube Cookie 未配置",
+            bg=C["ok_bg"] if ok else C["bad_bg"], fg=C["ok"] if ok else C["bad"])
 
     def _sync_mode_from_state(self):
-        if self.running:
+        if self.running or self.queue_running:
             return
-        plat = auto.platform_of(self.url_var.get().strip())
-        if plat == "bilibili":
-            self.set_mode("has_cookie", "B站免登录直取，点「开始抓取」即可")
-        elif plat == "youtube":
-            ok, name, mtime = auto.cookie_info("youtube")
-            if ok:
-                self.set_mode("has_cookie", "%s（%s）· 优先带 Cookie 抓字幕" % (name, mtime))
-            else:
-                self.set_mode("no_cookie", "免 Cookie 大概率被 YouTube 拦住，建议到「Cookie 设置」页一键导入")
-        else:
-            self.set_mode("no_cookie", "支持 YouTube 与 B站链接，粘贴后自动识别")
+        ok, name, mtime = auto.cookie_info("youtube")
+        guide = ("%s（%s）· 可批量加入 YouTube / B站链接" % (name, mtime)) if ok \
+            else "未配置 YouTube Cookie：队列含 YouTube 链接时会先引导导入"
+        self.set_mode("has_cookie" if ok else "no_cookie", guide)
 
     def push_log(self, s):
         s = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
@@ -502,8 +878,8 @@ class App:
                 item = self.q.get_nowait()
                 if item[0] == "log":
                     self._append_log(item[1])
-                elif item[0] == "done":
-                    self.on_done(item[1], item[2])
+                elif item[0] == "task_done":
+                    self.on_task_done(item[1], item[2], item[3], item[4])
                 elif item[0] == "ytdlp_done":
                     self.running = False
                     self.set_mode(self.mode)
@@ -526,98 +902,10 @@ class App:
         try:
             self.log.configure(state="normal")
             self.log.insert("end", s)
-            if self.running and "\r" in s:
-                pass
             self.log.see("end")
             self.log.configure(state="disabled")
         except Exception:
             pass
-
-    def _run_in_thread(self, steps):
-        """后台执行一串引擎调用，期间接管 stdout 到日志区；不阻塞界面。"""
-        if self.running:
-            return
-        url = self.url_var.get().strip()
-        if not url:
-            messagebox.showwarning("缺少链接", "请先在上方粘贴视频链接，或点「从链接文件读取」。")
-            return
-        plat = auto.platform_of(url)
-        if not plat:
-            messagebox.showwarning("链接不认识", "目前只支持 YouTube 和 B站链接。")
-            return
-        self.running = True
-        auto.write_link(url)
-        self.set_mode(self.mode)
-        env = dict(os.environ)
-        env["YB_SCRIBE_NO_OPEN"] = "1"   # 禁止引擎自动弹输出文件夹，改由本页结果栏打开
-
-        def worker():
-            old = sys.stdout
-            sys.stdout = LogTee(self)
-            try:
-                for label_text, script, extra in steps:
-                    ok, result = auto.try_engine(script, label_text, extra_args=extra, env=env)
-                    if ok:
-                        self.q.put(("done", True, result))
-                        return
-                    if auto._stop_requested:
-                        break
-                self.q.put(("done", False, None))
-            except Exception as e:
-                self.push_log("\n[界面异常] %s\n" % e)
-                self.q.put(("done", False, None))
-            finally:
-                sys.stdout = old
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def on_start(self):
-        """按钮 1：有 Cookie 直接抓；没 Cookie 重新检测；失败后进入只剩 1/3 的状态。"""
-        url = self.url_var.get().strip()
-        plat = auto.platform_of(url)
-        if plat == "bilibili":
-            self._run_in_thread([("方案 1：B站字幕直取（免登录，不下载音频）", auto.ENGINE_B, None)])
-            return
-        ok, name, mtime = auto.cookie_info("youtube")
-        if not ok:
-            if self.mode == "no_cookie":
-                self.push_log("\n[检测] 还没找到 YouTube Cookie。请点左侧「Cookie 设置」，在页面里一键读取或粘贴导入，导好后回来点本按钮。\n")
-            return
-        self.push_log("\n[检测] 找到 YouTube Cookie（%s，%s），带登录态抓字幕（不下载音频）...\n" % (name, mtime))
-        self._run_in_thread([("方案 1：带 Cookie 直抓字幕（快，不下载音频）",
-                              auto.ENGINE_A, ["--no-asr"])])
-
-    def on_try_free(self):
-        """按钮 2：免 Cookie 试；失败后 2 永久消失，只剩 1（配 Cookie 重试）和 3（音频）。"""
-        self._run_in_thread([("方案 1：免 Cookie 直取字幕（快）", auto.ENGINE_A2, None)])
-
-    def on_try_asr(self):
-        """按钮 3：音频转写，最后手段。"""
-        self._run_in_thread([("方案 3：音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"])])
-
-    def on_stop(self):
-        auto.stop()
-
-    def on_done(self, ok, result):
-        stopped = auto._stop_requested
-        self.running = False
-        auto._stop_requested = False
-        if stopped:
-            self.set_mode(self.mode, "已停止")
-            self.push_log("\n[已停止] 本次任务已中止。\n")
-            return
-        if ok:
-            self.set_last_result(result)
-            self.set_mode("has_cookie", "已出稿，点上方「查看文字稿」随时打开")
-            self.push_log("\n[完成] 文字稿：%s\n（不自动弹窗，点上方「查看文字稿」可随时看/复制）\n" % result)
-        else:
-            hint = auto._diagnose_hint(auto.platform_of(self.url_var.get().strip()) or "youtube", "subs")
-            if hint:
-                self.push_log("\n[诊断] %s\n" % hint)
-            self.set_mode("cookie_failed",
-                          "建议到「Cookie 设置」页重新导入 Cookie，再点「配好 Cookie 后重试」；确实不行再点音频")
-            self.push_log("\n[未出稿] 免 Cookie 路线已在本窗口禁用。建议先重新导入 Cookie 重试；仍不行再走音频。\n")
-        self._paint_badge()
 
     # ---------- 页 2：Cookie 设置（全图形化，不弹 TXT） ----------
     def _build_page_cookie(self):
@@ -627,7 +915,6 @@ class App:
         tk.Label(inner, text="YouTube 需要一次登录态 Cookie。全部在本页完成，不用手动改 TXT 文件。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
-        # 状态卡
         card = Card(inner)
         card.pack_card(fill="x", pady=(0, 12))
         c0 = tk.Frame(card, padx=18, pady=14)
@@ -637,7 +924,6 @@ class App:
         self.cookie_page_info = label(c0, "", 10, color=C["muted"])
         self.cookie_page_info.pack(anchor="w", pady=(10, 0))
 
-        # 方式一：浏览器一键读取
         card1 = Card(inner)
         card1.pack_card(fill="x", pady=(0, 12))
         c1 = tk.Frame(card1, padx=18, pady=14)
@@ -657,7 +943,6 @@ class App:
         self.browser_status = label(c1, "", 9, color=C["muted"])
         self.browser_status.pack(anchor="w", pady=(8, 0))
 
-        # 方式二：粘贴内容 / 选择文件
         card2 = Card(inner)
         card2.pack_card(fill="x", pady=(0, 12))
         c2 = tk.Frame(card2, padx=18, pady=14)
@@ -682,7 +967,6 @@ class App:
         self.cookie_status = label(r2b, "", 9, color=C["muted"])
         self.cookie_status.pack(side="left", padx=10)
 
-        # 首次获取引导（内联展示，不弹说明 TXT）
         card3 = Card(inner)
         card3.pack_card(fill="x", pady=(0, 16))
         c3 = tk.Frame(card3, padx=18, pady=14)
@@ -713,8 +997,14 @@ class App:
 
     def _after_cookie_installed(self, source):
         self.refresh_cookie_page()
+        was_gate = self.cookie_gate
+        self.cookie_gate = False
         self._sync_mode_from_state()
-        self.push_log("\n[Cookie] 已通过界面导入 YouTube Cookie（%s），现在可以点「开始抓取」。\n" % source)
+        if was_gate:
+            self.show_page("抓字幕")
+            self.push_log("\n[Cookie] 已导入 YouTube Cookie，点「已配好 Cookie，继续队列」即可开跑。\n")
+        else:
+            self.push_log("\n[Cookie] 已通过界面导入 YouTube Cookie（%s），现在可以点「开始队列」。\n" % source)
 
     @staticmethod
     def _friendly_browser_error(out):
@@ -965,7 +1255,7 @@ class App:
         messagebox.showinfo("已保存", "代理设置已保存到包内「配置.json」。")
 
     def update_ytdlp(self):
-        if self.running:
+        if self.running or self.queue_running:
             return
         self.show_page("抓字幕")
         self.push_log("\n[设置] 正在更新包内 yt-dlp...\n")
