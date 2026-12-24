@@ -86,6 +86,17 @@ def js_runtime_arg():
 
 
 def get_proxy():
+    # 优先用包内「配置.json」里手填的代理；留空则维持原自动探测（不改老行为）
+    try:
+        import json
+        cfg_path = os.path.join(BASE, "配置.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                custom = (json.load(f).get("proxy") or "").strip()
+            if custom:
+                return custom
+    except Exception:
+        pass
     for port in PROXY_PORTS:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(0.25)

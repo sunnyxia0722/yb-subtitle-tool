@@ -42,6 +42,17 @@ def fmt_time(sec):
 def detect_proxy():
     """探测本机代理端口，返回 urllib 用的 http 代理字符串；没有则返回空。
     注意：urllib 走 http:// 形式的 CONNECT 隧道，代理本身是 socks5 也通常同时支持 http。"""
+    # 优先用 GUI 设置页手填的代理；socks5:// 统一转成 urllib 可用的 http://
+    try:
+        import json
+        cfg_path = os.path.join(BASE, "配置.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                custom = (json.load(f).get("proxy") or "").strip()
+            if custom:
+                return "http://" + custom[len("socks5://"):] if custom.startswith("socks5://") else custom
+    except Exception:
+        pass
     for port in PROXY_PORTS:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(0.25)
