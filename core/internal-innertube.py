@@ -275,10 +275,10 @@ def main():
     if status != "OK":
         print("\n[失败] YouTube 返回：", status, "|", reason[:120])
         if status == "LOGIN_REQUIRED" or "登录" in reason or "bot" in reason.lower():
-            print("  这是「免 Cookie 路线」被 YouTube 拦下：代理出口 IP 常被判机器人，")
-            print("  要求登录才能读字幕——不是你的 Cookie 失效，这条路线本来就没读 Cookie。")
-            print("  在「Cookie」文件夹放好登录 Cookie 后，工具会优先带 Cookie 直抓字幕，几秒出稿，")
-            print("  不必再走音频转写。")
+            print("  这是「免 Cookie 路线」被 YouTube 拦下：代理出口 IP 被判机器人，")
+            print("  这条路线本来就不读 Cookie，所以重导 Cookie 对它无效。")
+            print("  若前面「扩展登录态 / 本地 Cookie」也都被拦，说明是当前出口 IP 的问题，")
+            print("  换一个住宅/家宽代理节点（或换网络）重试即可，不必反复重导 Cookie。")
         elif "not available" in reason.lower() or "不可" in reason or "unavailable" in reason.lower():
             print("  这个视频在当前网络下不可观看（常见于地区限制或视频本身被锁）。")
         else:

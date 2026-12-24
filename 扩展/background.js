@@ -73,16 +73,18 @@ async function sync(manual) {
   try {
     const bridge = await findBridge();
     if (!bridge) {
-      await saveState({ ok: false, error: '没找到正在运行的 YB Scribe 软件', at: Date.now() });
+      const msg = '没找到正在运行的 YB Scribe 软件';
+      await reportState({ ok: false, error: msg, at: Date.now() });
       chrome.action.setBadgeText({ text: '×' });
-      return { ok: false, error: '没找到正在运行的 YB Scribe 软件' };
+      return { ok: false, error: msg };
     }
     const cookies = await chrome.cookies.getAll({});
     const made = toNetscape(cookies);
     if (!made.loggedIn) {
-      await saveState({ ok: false, error: '当前浏览器还没登录 YouTube，请先在地址栏登录一次', at: Date.now() });
+      const msg = '当前浏览器还没登录 YouTube，请先在地址栏登录一次';
+      await reportState({ ok: false, error: msg, at: Date.now() }, bridge);
       chrome.action.setBadgeText({ text: '!' });
-      return { ok: false, error: '当前浏览器还没登录 YouTube' };
+      return { ok: false, error: msg };
     }
     const r = await fetch('http://127.0.0.1:' + bridge.port + '/sync', {
       method: 'POST',
@@ -92,13 +94,13 @@ async function sync(manual) {
     const j = await r.json().catch(() => ({}));
     const ok = r.ok && j.ok;
     const msg = ok ? ('已同步 ' + made.count + ' 条登录态') : (j.error || '同步失败');
-    await saveState({ ok, error: ok ? '' : msg, count: made.count, port: bridge.port, at: Date.now() });
+    await reportState({ ok, error: ok ? '' : msg, count: made.count, port: bridge.port, at: Date.now() }, bridge);
     chrome.action.setBadgeBackgroundColor({ color: ok ? '#16A34A' : '#DC2626' });
     chrome.action.setBadgeText({ text: ok ? '✓' : '!' });
     return { ok, error: msg };
   } catch (e) {
     const msg = String(e && e.message || e).slice(0, 120);
-    await saveState({ ok: false, error: msg, at: Date.now() });
+    await reportState({ ok: false, error: msg, at: Date.now() });
     chrome.action.setBadgeText({ text: '!' });
     return { ok: false, error: msg };
   } finally {
@@ -114,21 +116,46 @@ function readState() {
   return new Promise(resolve => chrome.storage.local.get('state', d => resolve(d.state || {})));
 }
 
-function schedule() {
-  chrome.alarms.create('yb-sync', { periodInMinutes: 3 });
-  chrome.alarms.create('yb-boot', { when: Date.now() + 4000 });
+/* 同步结果同时回报给本机软件，让主界面直接显示「为什么没连上」，
+ * 不必让用户点开扩展图标才知道失败原因（比如当前浏览器没登录 YouTube）。 */
+async function reportState(obj, bridge) {
+  await saveState(obj);
+  try {
+    const b = bridge || await findBridge();
+    if (!b) return;
+    await fetch('http://127.0.0.1:' + b.port + '/ext-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: b.code,
+        ok: !!obj.ok,
+        error: obj.error || '',
+        browser: browserName(),
+        count: obj.count || 0
+      })
+    });
+  } catch (e) { /* 回报失败不影响扩展本地状态 */ }
 }
 
-chrome.runtime.onInstalled.addListener(() => { schedule(); sync(false); });
-chrome.runtime.onStartup.addListener(() => { schedule(); sync(false); });
+function schedule() {
+  try {
+    chrome.alarms.create('yb-sync', { periodInMinutes: 3 });
+    chrome.alarms.create('yb-boot', { when: Date.now() + 4000 });
+  } catch (e) {
+    console.warn('[YB Scribe] 定时同步不可用：', e);
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => { sync(false); schedule(); });
+chrome.runtime.onStartup.addListener(() => { sync(false); schedule(); });
 chrome.alarms.onAlarm.addListener(() => sync(false));
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg && msg.type === 'yb-sync-now') {
-    sync(true).then(reply);
+    sync(true).then(reply, () => reply({ ok: false, error: '同步异常' }));
     return true;
   }
   if (msg && msg.type === 'yb-state') {
-    readState().then(reply);
+    readState().then(reply, () => reply({ ok: false, error: '读取状态失败' }));
     return true;
   }
 });

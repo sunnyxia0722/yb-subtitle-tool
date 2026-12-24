@@ -484,10 +484,10 @@ def diagnose(out, platform):
     if platform == "youtube":
         # 反爬机器人验证：主要是出口 IP 信誉问题，Cookie 合法也可能被拦。
         if "sign in to confirm" in low or "not a bot" in low:
-            return tip("YouTube 判定当前代理出口 IP 是机器人（Cookie 合法也可能被拦，换指纹无效）。"
-                       "优先换一个代理节点（尽量选住宅/家宽 IP）或换网络后重试；"
-                       "其次确认「Cookie」文件夹已放有效登录 Cookie；"
-                       "实在不行手动复制视频字幕粘给 AI 分析，一样能用。"), False
+            return tip("YouTube 判定当前代理出口 IP 是机器人（Cookie 与扩展登录态合法也可能被拦，"
+                       "换客户端指纹或加 PO Token 都绕不过 IP 级限制）。"
+                       "最有效的办法是换一个住宅/家宽代理节点（或暂时直连/换网络）后重试；"
+                       "不必反复重导 Cookie。实在不行手动复制视频字幕粘给 AI 分析，一样能用。"), False
         if "drm" in low or "protected" in low:
             return tip("这个视频受版权保护（DRM 加密），字幕和音频都被锁住，任何工具都拿不到——换节点、重跑、加 Cookie 都没用。"
                        "只能手动复制视频上显示的字幕，或自己听写，再粘给 AI 分析。"), False

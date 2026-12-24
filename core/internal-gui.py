@@ -738,6 +738,39 @@ class App:
             text, color = "● 出口自检：%s" % reason[:28], C["warn"]
         self.probe_label.configure(text=text, fg=color)
 
+    def on_compare_exit(self):
+        """一键对比「当前代理」与「直连」对 YouTube 的判定，快速确认是不是代理出口 IP 被风控。"""
+        self.push_log("\n[出口对比] 正在分别测当前代理与直连（各约 1~8 秒）…\n")
+
+        def worker():
+            try:
+                res = probe.compare()
+                self.q.put(("exit_compare", res))
+            except Exception as e:
+                self.q.put(("exit_compare", None, str(e)[:120]))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_exit_compare(self, res, err=""):
+        if err or not res:
+            self.push_log("[出口对比] 检测失败：%s\n" % (err or "未知错误"))
+            return
+        wp, dr = res
+        def fmt(r):
+            return "%s（%s）" % (r.get("level"), r.get("reason") or "")
+        self.push_log("[出口对比] 当前代理：%s\n" % fmt(wp))
+        self.push_log("[出口对比] 直连出口：%s\n" % fmt(dr))
+        if wp.get("level") == "ok" and dr.get("level") != "ok":
+            self.push_log("[出口对比] 结论：当前代理正常，保持现状即可。\n")
+        elif wp.get("level") == "bot" and dr.get("level") == "ok":
+            self.push_log("[出口对比] 结论：问题在当前代理出口 IP，切一个住宅/家宽节点即可恢复；"
+                          "不必重导 Cookie，也不必重装扩展。\n")
+        elif wp.get("level") == "bot" and dr.get("level") == "bot":
+            self.push_log("[出口对比] 结论：代理与直连都被判机器人，属于 YouTube 近期收紧的出口风控；"
+                          "换干净住宅/移动节点或稍后再试。\n")
+        else:
+            self.push_log("[出口对比] 结论：以上为两条出口的实时判定，可据此选择是否换节点。\n")
+
     # ---------- 扩展同步提示 ----------
     def _sync_ext_hint(self):
         """登录态统一走方式 A 扩展同步；不再提供任何浏览器验证小窗口。"""
@@ -1401,6 +1434,8 @@ class App:
                     self.push_log("\n[出口自检] %s（代理：%s）\n" %
                                   (self.proxy_probe["reason"],
                                    self.proxy_probe.get("proxy") or "直连"))
+                elif item[0] == "exit_compare":
+                    self._apply_exit_compare(item[1], item[2] if len(item) > 2 else "")
                 elif item[0] == "status":
                     # 运行中由 _render_progress 统一维护一行进度，避免被零碎日志刷掉
                     if not any(t["status"] == "running" for t in self.tasks):
@@ -1520,6 +1555,7 @@ class App:
         btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "卸载扩展", self.on_uninstall_ext, primary=False).pack(side="left", padx=(8, 0))
+        btn(br, "对比代理/直连出口", self.on_compare_exit, primary=False).pack(side="left", padx=(8, 0))
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
@@ -1610,9 +1646,18 @@ class App:
                      getattr(self, "bridge_port", "")))
             fg = C["ok"]
         else:
-            text = ("● 等待扩展连接：本机同步服务已就绪（配对码 %s）；"
-                    "按上方步骤在已登录 YouTube 的浏览器一键安装扩展即可。" % code)
-            fg = C["muted"]
+            err = str(st.get("ext_error") or "").strip()
+            if err:
+                text = ("● 扩展已安装，但还没同步成功：%s。\n"
+                        "  请在已登录 YouTube 的浏览器点扩展图标 →「立即同步一次」；"
+                        "若仍是「没找到正在运行的 YB Scribe 软件」，请重启软件后点扩展图标重试。"
+                        "（本机端口 %s，配对码 %s）" % (err, getattr(self, "bridge_port", ""), code))
+                fg = C["bad"]
+            else:
+                text = ("● 等待扩展连接：本机同步服务已就绪（配对码 %s）；"
+                        "按上方步骤在已登录 YouTube 的浏览器一键安装扩展即可。"
+                        "装好后点一次扩展图标 →「立即同步一次」可立刻生效（之后每 3 分钟自动同步）。" % code)
+                fg = C["muted"]
         self.bridge_state_label.configure(text=text, fg=fg)
 
     def on_open_extension_dir(self):

@@ -142,7 +142,8 @@ class _Handler(BaseHTTPRequestHandler):
         })
 
     def do_POST(self):
-        if self.path.split("?")[0] != "/sync":
+        route = self.path.split("?")[0]
+        if route not in ("/sync", "/ext-state"):
             self._json({"ok": False, "error": "not found"}, 404)
             return
         try:
@@ -154,6 +155,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if not isinstance(data, dict) or str(data.get("code", "")).strip().upper() != pair_code():
             self._json({"ok": False, "error": "配对码不对"}, 403)
+            return
+        if route == "/ext-state":
+            # 只看扩展上报的成功/失败原因，绝不覆盖 last_sync 与已同步的登录态
+            ok = bool(data.get("ok"))
+            _write_status(ext_ok=ok,
+                          ext_error="" if ok else str(data.get("error") or "同步失败")[:200],
+                          ext_browser=str(data.get("browser") or "")[:40],
+                          ext_at=time.time())
+            self._json({"ok": True})
             return
         text = str(data.get("text") or "")
         # 只认 YouTube 登录态，避免空 Cookie / 其它站点把已配置的有效 Cookie 冲掉
@@ -171,7 +181,8 @@ class _Handler(BaseHTTPRequestHandler):
         browser = str(data.get("browser") or "浏览器")[:40]
         count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
         _write_status(last_sync=time.time(), browser=browser, count=count,
-                      cookie_file=os.path.basename(EXT_COOKIE_FILE))
+                      cookie_file=os.path.basename(EXT_COOKIE_FILE),
+                      ext_ok=True, ext_error="", ext_browser=browser)
         self._json({"ok": True, "msg": msg, "count": count})
 
 
@@ -227,11 +238,12 @@ def uninstall():
 
 
 def bridge_text():
-    """供界面显示的简短状态行。"""
+    """供界面显示的简短状态行；扩展上报失败原因时一并显示，方便定位。"""
     st = status()
     ts = st.get("last_sync") or 0
     if not ts:
-        return "● 扩展同步：未连接"
+        err = str(st.get("ext_error") or "").strip()
+        return "● 扩展同步：未连接" + ("（扩展提示：%s）" % err if err else "")
     age = int(time.time() - ts)
     when = "刚刚" if age < 90 else ("%d 分钟前" % (age // 60) if age < 3600 else "%d 小时前" % (age // 3600))
     return "● 扩展同步：%s · %s" % (st.get("browser") or "已连接", when)

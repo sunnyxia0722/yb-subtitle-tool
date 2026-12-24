@@ -4,7 +4,8 @@
 
 用途：软件启动时后台跑一次，队列开始时按需刷新，仅作状态提示。
 注意：匿名请求被判 LOGIN_REQUIRED 不代表带登录态的直抓也会失败，
-因此调度器不会据此跳过「扩展登录态 / 本地 Cookie」直抓，浏览器窗口仍是最后兜底。
+因此调度器不会据此跳过「扩展登录态 / 本地 Cookie」直抓；
+而若带登录态仍全部被拦，通常就是出口 IP 级风控，换节点才有效。
 
 只发一次轻量 Innertube player 请求，不重试、不下载、不读 Cookie。
 """
@@ -30,10 +31,8 @@ TEST_VIDEO_ID = "jNQXAC9IVRw"
 TIMEOUT = 8
 
 
-def probe(timeout=TIMEOUT):
+def _run(opener, proxy, timeout=TIMEOUT):
     """返回 dict：level ∈ ok / bot / warn / offline，reason、proxy。"""
-    proxy = innertube.detect_proxy()
-    opener = innertube.make_opener(proxy)
     payload = json.dumps({
         "context": {"client": innertube.CLIENT},
         "videoId": TEST_VIDEO_ID,
@@ -63,3 +62,20 @@ def probe(timeout=TIMEOUT):
     return {"level": "warn",
             "reason": (status + " | " + reason).strip(" |") or "出口状态未知",
             "proxy": proxy}
+
+
+def probe(timeout=TIMEOUT):
+    proxy = innertube.detect_proxy()
+    return _run(innertube.make_opener(proxy), proxy, timeout)
+
+
+def compare(timeout=TIMEOUT):
+    """对比「当前代理」和「直连」两个出口，帮助用户快速确认是不是代理 IP 被风控。
+
+    返回 (代理结果, 直连结果)；直连显式清空 ProxyHandler，避免读系统代理。
+    """
+    proxy = innertube.detect_proxy()
+    with_proxy = _run(innertube.make_opener(proxy), proxy or "直连", timeout)
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    direct = _run(direct_opener, "直连", timeout)
+    return with_proxy, direct
