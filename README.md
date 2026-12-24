@@ -12,8 +12,7 @@
 
 不想折腾环境的，直接下载绿色版，解压、双击就能用，电脑不用装 Python/Node 任何东西，用完删文件夹即彻底卸载（下载的东西都锁在包内；若装过方式 A 扩展，删文件夹前先在 Cookie 设置点「卸载扩展」并在浏览器扩展页点一次「移除」）：
 
-- **绿色版（Windows，约 131MB）**：到 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases/latest) 下载 `yb-subtitle-tool-v1.0.0.zip`（国内打开可能稍慢，耐心等）；
-  [Gitee Releases](https://gitee.com/progxg/yb-subtitle-tool/releases) 也有发行版，但 Gitee 单文件上限 100MB，页面里给了 GitHub 的下载链接。
+- **绿色版（Windows，约 131MB）**：到 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases/latest) 下载最新发行版 zip（国内打开可能稍慢，耐心等）；
   下载后解压即可用，日常双击「启动 YB Scribe.vbs」打开桌面窗口（完全不闪黑框；
   同目录的「启动 YB Scribe.bat」功能相同），一行一个链接粘进去、点「开始队列」即可。
   旧黑窗口入口「步骤2：一键抓字幕.bat」保留作备用。完整操作步骤见包内《使用说明.txt》。
