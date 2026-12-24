@@ -15,5 +15,11 @@
   "action": {
     "default_title": "YB Scribe 登录态同步",
     "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "yb-scribe-sync@local",
+      "strict_min_version": "109.0"
+    }
   }
 }

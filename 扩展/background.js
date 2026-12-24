@@ -17,6 +17,18 @@ function clean(s) {
   return String(s == null ? '' : s).replace(/[\t\r\n]/g, ' ');
 }
 
+function browserName() {
+  const ua = navigator.userAgent;
+  if (ua.includes('Edg/')) return 'Edge';
+  if (ua.includes('QQBrowser')) return 'QQ浏览器';
+  if (ua.includes('360SE') || ua.includes('QIHU 360')) return '360浏览器';
+  if (ua.includes('OPR/')) return 'Opera';
+  if (ua.includes('Vivaldi')) return 'Vivaldi';
+  if (ua.includes('Brave')) return 'Brave';
+  if (ua.includes('Firefox/')) return 'Firefox';
+  return 'Chrome';
+}
+
 function toNetscape(cookies) {
   const lines = [
     '# Netscape HTTP Cookie File',
@@ -75,7 +87,7 @@ async function sync(manual) {
     const r = await fetch('http://127.0.0.1:' + bridge.port + '/sync', {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ code: bridge.code, text: made.text, browser: navigator.userAgent.includes('Edg/') ? 'Edge' : 'Chrome' })
+      body: JSON.stringify({ code: bridge.code, text: made.text, browser: browserName() })
     });
     const j = await r.json().catch(() => ({}));
     const ok = r.ok && j.ok;
