@@ -19,7 +19,9 @@ import urllib.error
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
-OUT_DIR = os.path.join(BASE, "输出")
+JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
+OUT_DIR = (os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID, "输出")
+           if JOB_ID else os.path.join(BASE, "输出"))
 LOG_DIR = os.path.join(BASE, "日志")
 
 # 常见代理端口，哪个通用哪个（YouTube 需要代理才能访问）

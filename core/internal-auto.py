@@ -18,6 +18,7 @@ import glob
 import locale
 import subprocess
 import importlib.util
+import shutil
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 PY = sys.executable                       # 包内 python.exe，不碰系统环境
@@ -31,21 +32,44 @@ ENGINE_A2 = os.path.join(CORE, "internal-innertube.py")
 ENGINE_B = os.path.join(CORE, "internal-bili.py")   # B站字幕 API 直取（免 Cookie / 不下载音频）
 
 _OUT_ENC = locale.getpreferredencoding(False) or "utf-8"
-_active_proc = None
+_active_procs = {}     # job_id -> Popen，支持最多 3 条并发时各自独立终止
+_stop_flags = {}       # job_id -> bool
+_last_outputs = {}     # job_id -> 最后一次引擎输出，供并发诊断各自归因
 _stop_requested = False
 _last_output = ""
+_log_sink = None       # GUI 注入线程安全的 push_log，避免多线程抢 sys.stdout
 
 
-def stop():
-    """供 GUI 的「停止」按钮调用：终止当前子进程，不遗留后台进程。"""
+def set_log_sink(fn):
+    """GUI 启动时注入日志回调；命令行独立运行时保持 None（照常写 stdout）。"""
+    global _log_sink
+    _log_sink = fn
+
+
+def stop(job_id=None):
+    """供 GUI 的「停止」按钮调用：终止指定任务或全部子进程，不遗留后台进程。"""
     global _stop_requested
-    _stop_requested = True
-    proc = _active_proc
-    if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-        except Exception:
-            pass
+    if job_id is None:
+        _stop_requested = True
+        for k in set(_stop_flags) | set(_active_procs):
+            _stop_flags[k] = True
+        procs = list(_active_procs.values())
+    else:
+        _stop_flags[job_id] = True
+        procs = [_active_procs.get(job_id)]
+    for proc in procs:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+def last_output(job_id=None):
+    """返回指定任务的最后一次引擎输出，避免并发任务诊断串台。"""
+    if job_id is not None:
+        return _last_outputs.get(job_id, "")
+    return _last_output
 
 
 def clean_url(url):
@@ -106,18 +130,34 @@ def file_mtime_ns(p):
         return 0
 
 
-def snapshot():
+def snapshot(out_dir=None):
     """记录输出目录里所有 txt 的路径与纳秒级修改时间，用于精确判断本次是否新出稿。"""
     snap = {}
-    for p in glob.glob(os.path.join(OUT_DIR, "*.txt")):
+    for p in glob.glob(os.path.join(out_dir or OUT_DIR, "*.txt")):
         t = file_mtime_ns(p)
         if t:
             snap[p] = t
     return snap
 
 
-def _emit_bytes(chunk):
-    """逐字节透传引擎输出：黑窗口进度条实时刷新、中文不乱码；GUI 下自动落到日志区。"""
+def job_dir_of(job_id):
+    """并发任务私有临时区（输出/音频/字幕都在这里，互不干扰）。"""
+    return os.path.join(BASE, "运行环境", "_tmp", "jobs", job_id) if job_id else None
+
+
+def _emit_bytes(chunk, tag=""):
+    """逐字节透传引擎输出；GUI 并发时走线程安全日志回调并标注任务号，避免多线程抢 sys.stdout。"""
+    if _log_sink is not None:
+        text = chunk.decode(_OUT_ENC, "replace")
+        if tag:
+            lines = [("[任务#%s] %s" % (tag, ln) if ln.strip() and not ln.startswith("\r") else ln)
+                     for ln in text.split("\n")]
+            text = "\n".join(lines)
+        try:
+            _log_sink(text)
+        except Exception:
+            pass
+        return
     out = sys.stdout
     buf = getattr(out, "buffer", None)
     if buf is not None:
@@ -134,49 +174,78 @@ def _emit_bytes(chunk):
         pass
 
 
-def try_engine(script, label, extra_args=None, env=None):
+def _emit_text(s, tag=""):
+    if _log_sink is not None:
+        _emit_bytes(s.encode("utf-8"), tag)
+    else:
+        print(s)
+
+
+def try_engine(script, label, extra_args=None, env=None, tag=""):
     """运行一个引擎；返回 (是否出稿, 新文件路径)。输出实时透传并收集，供失败时诊断。
     extra_args: 传给引擎的额外命令行参数（如 --no-asr、--asr-only）。
-    env: 可选环境变量覆盖（GUI 传 YB_SCRIBE_NO_OPEN=1 禁止引擎自动弹文件夹）。"""
-    global _active_proc, _last_output, _stop_requested
-    print("\n" + "-" * 56)
-    print("正在尝试：%s" % label)
-    print("-" * 56)
-    before = snapshot()
+    env: 可选环境变量覆盖（GUI 传 YB_SCRIBE_NO_OPEN=1 / YB_SCRIBE_JOB_ID=<任务号>）。
+    tag: 并发时用于日志标注的任务号。"""
+    global _last_output, _stop_requested
+    job = (env or {}).get("YB_SCRIBE_JOB_ID", "")
+    job_dir = job_dir_of(job)
+    out_dir = os.path.join(job_dir, "输出") if job_dir else OUT_DIR
+    if job_dir:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+    _emit_text("\n" + "-" * 56, tag)
+    _emit_text("正在尝试：%s" % label, tag)
+    _emit_text("-" * 56, tag)
+    before = snapshot(out_dir)
     cmd = [PY, script] + list(extra_args or [])
     chunks = []
     proc = None
     try:
         proc = subprocess.Popen(cmd, cwd=BASE, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, bufsize=0, env=env)
-        _active_proc = proc
+        _active_procs[job] = proc
         while True:
             chunk = proc.stdout.read(4096)
             if not chunk:
                 break
-            _emit_bytes(chunk)
+            _emit_bytes(chunk, tag)
             chunks.append(chunk)
         proc.stdout.close()
         proc.wait()
     except Exception as e:
-        print("方案执行出错：", str(e)[:120])
+        _emit_text("方案执行出错：%s" % str(e)[:120], tag)
     finally:
-        _active_proc = None
+        _active_procs.pop(job, None)
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except Exception:
                 pass
-    _last_output = b"".join(chunks).decode(_OUT_ENC, "replace")
-    if _stop_requested:
-        print("\n[已停止] 本次任务已中止。")
+    full = b"".join(chunks).decode(_OUT_ENC, "replace")
+    _last_output = full
+    _last_outputs[job] = full
+    if _stop_requested or _stop_flags.get(job, False):
+        _emit_text("\n[已停止] 本次任务已中止。", tag)
+        if job_dir:
+            shutil.rmtree(job_dir, ignore_errors=True)
         return False, None
-    after = snapshot()
-    # 真正的新稿 = 新增文件，或修改时间变大的文件（覆盖同名也算成功）
+    after = snapshot(out_dir)
+    # 真正的新稿 = 本任务私有输出目录里的新增文件，或修改时间变大的文件
     new = [p for p, t in after.items() if p not in before or t > before[p]]
     if new:
         new.sort(key=lambda p: file_mtime_ns(p), reverse=True)
-        return True, new[0]
+        src = new[0]
+        if job_dir:
+            # 搬到公共「输出」文件夹；同名则覆盖（与旧版重复抓同一视频的行为一致）
+            final = os.path.join(OUT_DIR, os.path.basename(src))
+            os.makedirs(OUT_DIR, exist_ok=True)
+            try:
+                os.replace(src, final)
+            except Exception:
+                shutil.move(src, final)
+            shutil.rmtree(job_dir, ignore_errors=True)
+            src = final
+        return True, src
     return False, None
 
 
@@ -363,14 +432,25 @@ def cookie_expiry_info(platform="youtube"):
     return "ok", "有效期至 %s" % day
 
 
-def _diagnose_hint(platform, stage="subs"):
-    """复用 internal-grab.py 的诊断函数，把引擎真实报错翻译成人话。"""
+def clear_job(job_id):
+    """任务结束后清理该 job 的停止标记、输出记录与私有临时目录。"""
+    _stop_flags.pop(job_id, None)
+    _last_outputs.pop(job_id, None)
+    _active_procs.pop(job_id, None)
+    d = job_dir_of(job_id)
+    if d:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _diagnose_hint(platform, stage="subs", output=None):
+    """复用 internal-grab.py 的诊断函数，把引擎真实报错翻译成人话。
+    并发时由调用方传入本任务的 output，避免读取全局 _last_output 串台。"""
     try:
         spec = importlib.util.spec_from_file_location("yb_grab", ENGINE_A)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         fn = mod.diagnose_audio if stage == "audio" else mod.diagnose
-        ret = fn(_last_output, platform)
+        ret = fn(output if output is not None else _last_output, platform)
         # diagnose() 返回 (提示文字, 是否建议重试)，diagnose_audio() 返回纯字符串
         if isinstance(ret, tuple):
             return str(ret[0] or "")

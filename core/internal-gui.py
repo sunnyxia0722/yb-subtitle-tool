@@ -24,6 +24,7 @@ OUT_DIR = os.path.join(BASE, "输出")
 COOKIE_DIR = os.path.join(BASE, "Cookie")
 CONFIG_FILE = os.path.join(BASE, "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
+MAX_PARALLEL = 3          # 队列内最多同时并行处理的任务数
 
 # 加载总控模块（文件名带连字符，须用 importlib）
 import importlib.util
@@ -201,8 +202,10 @@ class App:
         self.root.geometry("1060x780")
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
-        self.running = False          # 当前有子进程在跑
+        self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
+        self.stop_all = False         # 用户点「停止」：中止全部并行任务并清空等待项
+        self.finish_reported = False  # 本轮队列完成提示只打一次
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
@@ -232,6 +235,7 @@ class App:
         self._sync_cdp_buttons()
         self._load_last_result()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        auto.set_log_sink(self.push_log)   # 并发线程统一走线程安全日志队列
         self.root.after(80, self._poll)
 
     # ---------- 主框架 ----------
@@ -478,6 +482,8 @@ class App:
         if msgs:
             self.push_log("\n[队列] %s。\n" % "；".join(msgs))
         self._refresh_queue_view()
+        if accepted and self.queue_running:
+            self._schedule_queue()   # 运行中追加链接时，有空位立即补位
         return len(accepted)
 
     def on_add_links(self):
@@ -496,9 +502,7 @@ class App:
         done = sum(1 for t in self.tasks if t["status"] == "done")
         failed = sum(1 for t in self.tasks if t["status"] == "failed")
         waiting = sum(1 for t in self.tasks if t["status"] == "waiting")
-        self.queue_stats.configure(
-            text="共 %d 条 · 等待 %d · 成功 %d · 失败 %d · 待处理 %d/%d" %
-                 (len(self.tasks), waiting, done, failed, active, QUEUE_LIMIT))
+        running_now = sum(1 for t in self.tasks if t["status"] == "running")
 
         if not self.tasks:
             label(self.queue_rows, "  队列为空：在上方粘贴链接，一行一个，然后点「开始队列」。",
@@ -509,6 +513,10 @@ class App:
                 self._build_task_row(idx, t, waiting_ids)
 
         busy = (self.running or self.queue_running)
+        self.queue_stats.configure(
+            text="共 %d 条 · 等待 %d · 成功 %d · 失败 %d · 进行中 %d/%d · 待处理 %d/%d" %
+                 (len(self.tasks), waiting, done, failed, running_now, MAX_PARALLEL,
+                  active, QUEUE_LIMIT))
         self.btn_retry_failed.configure(state="normal" if failed else "disabled")
         self.btn_clear_queue.configure(state="normal" if (self.tasks and not busy) else "disabled")
 
@@ -629,6 +637,8 @@ class App:
         self.tasks = []
         self.retry_modes.clear()
         self.cookie_gate = False
+        self.stop_all = False
+        self.finish_reported = False
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
@@ -660,19 +670,33 @@ class App:
         steps.append(asr_step)
         return steps
 
+    def _update_progress_status(self):
+        """主界面只显示一行：当前并行几条、分别是哪几条。"""
+        running = [t for t in self.tasks if t["status"] == "running"]
+        if not running:
+            return
+        ids = "、".join("#%s" % t["id"] for t in running)
+        self.set_mode("has_cookie", "并行处理 %d/%d 条：%s" % (len(running), MAX_PARALLEL, ids))
+
     def _schedule_queue(self):
-        """主线程调用：空闲时启动下一条 waiting；缺 YouTube Cookie 时整队停在开工前。"""
-        if self.running or self.queue_running:
+        """主线程调用：补位式调度，最多同时 MAX_PARALLEL 条并行；有空位就立刻补下一条 waiting。"""
+        if self.stop_all:
             return
+        running = [t for t in self.tasks if t["status"] == "running"]
+        free = MAX_PARALLEL - len(running)
         waiting = [t for t in self.tasks if t["status"] == "waiting"]
-        if not waiting:
-            self._finish_queue()
+        if free <= 0:
             return
+        if not waiting:
+            if not running:
+                self._finish_queue()
+            return
+
         need_yt = any(t["plat"] == "youtube" for t in self.tasks if t["status"] in ("waiting", "running"))
         level, detail = auto.cookie_expiry_info("youtube")
         if need_yt and level in ("none", "expired"):
             word = "还没配置" if level == "none" else "已过期（%s）" % detail
-            self.push_log("\n[提示] YouTube Cookie %s：本条先按「免 Cookie 直取 → 音频转写」自动跑；"
+            self.push_log("\n[提示] YouTube Cookie %s：本轮 YouTube 链接先按「免 Cookie 直取 → 音频转写」自动跑；"
                           "配好 Cookie 后 YouTube 会优先走带 Cookie 直抓。\n" % word)
             if not self.guide_shown:
                 self.guide_shown = True
@@ -680,52 +704,59 @@ class App:
         else:
             self.guide_shown = False
         self.cookie_gate = False
-        task = waiting[0]
-        task["status"] = "running"
+
         self.queue_running = True
         self.running = True
-        self.url_var.set(task["url"])
-        auto.write_link(task["url"])
+        self.finish_reported = False
+        to_start = waiting[:free]
+        for task in to_start:
+            task["status"] = "running"
+            total = sum(1 for t in self.tasks if t["status"] == "running")
+            self.url_var.set(task["url"])
+            auto.write_link(task["url"])
+            self.push_log("\n[队列] 开始第 %s 条（%s，并行 %d/%d）：%s\n" %
+                          (task["id"], "YouTube" if task["plat"] == "youtube" else "B站",
+                           total, MAX_PARALLEL, task["url"]))
+            self._start_task_worker(task)
         self._refresh_queue_view()
-        self.set_mode("has_cookie", "正在处理第 %s 条 · %s" % (task["id"], self._short_url(task["url"])))
-        self.push_log("\n[队列] 开始第 %s 条（%s）：%s\n" %
-                      (task["id"], "YouTube" if task["plat"] == "youtube" else "B站", task["url"]))
+        self._update_progress_status()
 
+    def _start_task_worker(self, task):
+        """每条任务独立线程 + 独立 job 私有输出区，互不抢临时文件、互不串台诊断。"""
+        tid = task["id"]
+        job = "t%d" % tid
         env = dict(os.environ)
         env["YB_SCRIBE_NO_OPEN"] = "1"   # 禁止引擎自动弹输出文件夹，改由本页结果栏打开
+        env["YB_SCRIBE_JOB_ID"] = job    # 引擎写入私有输出/临时区，完成后由总控搬到「输出」
         steps = self._steps_for(task)
-        tid = task["id"]
 
         def worker():
-            old = sys.stdout
-            sys.stdout = LogTee(self)
             stopped = False
             try:
                 for idx, (label_text, script, extra) in enumerate(steps):
-                    ok_run, result = auto.try_engine(script, label_text, extra_args=extra, env=env)
+                    ok_run, result = auto.try_engine(script, label_text, extra_args=extra,
+                                                     env=env, tag=str(tid))
                     if ok_run:
                         self.q.put(("task_done", tid, True, result, False))
                         return
-                    if auto._stop_requested:
+                    if self.stop_all or auto._stop_flags.get(job) or auto._stop_requested:
                         stopped = True
                         break
                     if idx + 1 < len(steps):
-                        self.push_log("\n[自动切换] 上一步没出稿，自动尝试：%s"
-                                      "（无需手动选择；不想等可点「停止」）。\n" % steps[idx + 1][0])
+                        self.push_log("\n[任务#%s][自动切换] 上一步没出稿，自动尝试：%s"
+                                      "（无需手动选择；不想等可点「停止」）。\n" % (tid, steps[idx + 1][0]))
                 self.q.put(("task_done", tid, False, None, stopped))
             except Exception as e:
-                self.push_log("\n[界面异常] %s\n" % e)
+                self.push_log("\n[任务#%s][异常] %s\n" % (tid, e))
                 self.q.put(("task_done", tid, False, None, False))
-            finally:
-                sys.stdout = old
 
         threading.Thread(target=worker, daemon=True).start()
 
     def on_task_done(self, tid, ok, result, stopped):
+        job = "t%d" % tid
+        out = auto.last_output(job)      # 先取本任务输出，再清理，保证诊断归因不错乱
+        auto.clear_job(job)
         task = next((t for t in self.tasks if t["id"] == tid), None)
-        self.running = False
-        auto._stop_requested = False
-        self.url_var.set("")
         if task:
             if stopped:
                 task["status"] = "canceled"
@@ -737,28 +768,36 @@ class App:
                 self.push_log("\n[完成] 第 %s 条文字稿：%s\n" % (tid, result))
             else:
                 task["status"] = "failed"
-                hint = auto._diagnose_hint(task["plat"] or "youtube", "subs")
+                hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
                 task["error"] = hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理"
                 self.push_log("\n[未出稿] 第 %s 条：%s\n" % (tid, task["error"]))
 
-        if stopped:
-            for t in self.tasks:
-                if t["status"] == "waiting":
-                    t["status"] = "canceled"
-                    t["error"] = "已停止"
-            self.queue_running = False
-            self._refresh_queue_view()
-            self.push_log("\n[已停止] 当前任务已中止，剩余等待项已清空。\n")
-            self._sync_mode_from_state()
+        self.running = any(t["status"] == "running" for t in self.tasks)
+        self.queue_running = self.running or any(t["status"] == "waiting" for t in self.tasks)
+        if not any(t["status"] == "running" for t in self.tasks):
+            self.url_var.set("")
+
+        if self.stop_all:
+            if not self.running:
+                self.stop_all = False
+                self.push_log("\n[已停止] 全部任务已中止，剩余等待项已清空。\n")
+                self._finish_queue()
+            else:
+                self._refresh_queue_view()
+                self._update_progress_status()
             return
 
         self._refresh_queue_view()
-        self.queue_running = False   # 让调度器重新进入，接下一条
-        self._schedule_queue()
+        self._schedule_queue()   # 有空位就补下一条；全部结束则打印队列完成
 
     def _finish_queue(self):
         self.queue_running = False
         self.running = False
+        auto._stop_requested = False
+        self.stop_all = False
+        if self.finish_reported:
+            return
+        self.finish_reported = True
         done = sum(1 for t in self.tasks if t["status"] == "done")
         failed = sum(1 for t in self.tasks if t["status"] == "failed")
         if done or failed:
@@ -870,6 +909,7 @@ class App:
         """点「开始队列」：输入区还有未加入的链接时自动入队，然后启动调度。"""
         if self.running or self.queue_running:
             return
+        self.finish_reported = False
         pending = self.link_input.get("1.0", "end").strip()
         if pending:
             self.add_links_from_text(self.link_input.get("1.0", "end"))
@@ -879,7 +919,19 @@ class App:
         self._schedule_queue()
 
     def on_stop(self):
+        """停止全部并行任务，并把剩余等待项标为已停止。"""
+        self.stop_all = True
         auto.stop()
+        for t in self.tasks:
+            if t["status"] == "waiting":
+                t["status"] = "canceled"
+                t["error"] = "已停止"
+        self.push_log("\n[已停止] 正在中止全部并行任务，剩余等待项已清空。\n")
+        if not any(t["status"] == "running" for t in self.tasks):
+            self._finish_queue()
+        else:
+            self._refresh_queue_view()
+            self._update_progress_status()
 
     def on_close(self):
         pending = sum(1 for t in self.tasks if t["status"] in ("waiting", "running"))

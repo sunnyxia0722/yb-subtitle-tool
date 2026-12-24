@@ -18,15 +18,18 @@ import threading
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
-OUT_DIR = os.path.join(BASE, "输出")
-TEMP_ROOT = os.path.join(BASE, "运行环境", "_tmp")         # 音频等临时文件统一放这里，用完即删
+# 并发时每个任务通过 YB_SCRIBE_JOB_ID 拿到私有输出与临时区，互不抢文件
+JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
+JOB_ROOT = os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID) if JOB_ID else None
+OUT_DIR = os.path.join(JOB_ROOT, "输出") if JOB_ROOT else os.path.join(BASE, "输出")
+TEMP_ROOT = os.path.join(JOB_ROOT, "tmp") if JOB_ROOT else os.path.join(BASE, "运行环境", "_tmp")
 AUDIO_DIR = os.path.join(TEMP_ROOT, "音频")                # 音频只是中间产物，不再单独留一个「音频」文件夹
 LOG_DIR = os.path.join(BASE, "日志")     # 只记成功：日期/平台/视频ID/完整网址，和专家那条线完全无关
 PY = sys.executable                       # 绿色版：这就是包内 python.exe，不碰系统的
 ENV_DIR = os.path.join(BASE, "runtime")
 NODE_EXE = os.path.join(ENV_DIR, "JS运行时", "node.exe")   # 包内自带 JS 运行时
 MODEL_DIR = os.path.join(BASE, "模型缓存")                 # 模型锁在包内，删文件夹即卸载
-TMP_DIR = TEMP_ROOT                                        # 原有临时文件区，和音频共用同一个地方
+TMP_DIR = TEMP_ROOT                                        # 字幕中间文件区，和音频共用同一个地方
 os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(AUDIO_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -313,9 +316,9 @@ def srt_to_txt(srt_path, txt_path, url=""):
 
 
 def clean_tmp():
-    """只删本目录的字幕中间文件；音频由 remove_audio 单独处理。"""
+    """只删本任务临时区的字幕中间文件；音频由 remove_audio 单独处理。"""
     for ext in ("*.srt", "*.vtt", "*.ass", "*.json3"):
-        for p in glob.glob(os.path.join(BASE, ext)):
+        for p in glob.glob(os.path.join(TMP_DIR, ext)):
             try:
                 os.remove(p)
             except Exception:
@@ -338,7 +341,7 @@ def remove_audio(audio_path):
 def get_subs():
     subs = []
     for ext in ("*.srt", "*.vtt"):
-        subs += glob.glob(os.path.join(BASE, ext))
+        subs += glob.glob(os.path.join(TMP_DIR, ext))
     return subs
 
 
@@ -364,7 +367,7 @@ def build_sub_cmd(url, common, client):
         cmd += ["--extractor-args", "youtube:player_client=" + client]
     cmd += ["--skip-download", "--write-subs", "--write-auto-subs",
             "--sub-langs", "zh-Hans,zh-CN,zh,en", "--sub-format", "vtt/best",
-            "--sleep-requests", "1", "-o", os.path.join(BASE, "tmp.%(ext)s"), url]
+            "--sleep-requests", "1", "-o", os.path.join(TMP_DIR, "tmp.%(ext)s"), url]
     return cmd
 
 
