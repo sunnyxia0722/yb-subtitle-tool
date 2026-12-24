@@ -42,7 +42,9 @@ JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
 JOB_ROOT = os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID) if JOB_ID else ""
 OUT_DIR = os.path.join(JOB_ROOT, "输出") if JOB_ROOT else os.path.join(BASE, "输出")
 TMP_DIR = os.path.join(JOB_ROOT, "临时") if JOB_ROOT else os.path.join(BASE, "运行环境", "_tmp")
-PROFILE_DIR = os.path.join(BASE, "运行环境", "_tmp", "browser_profile")
+def profile_dir_of(browser_key):
+    """每种浏览器用独立 profile 目录，避免 Chrome/Edge 混用同一目录互相破坏登录态与密钥。"""
+    return os.path.join(BASE, "运行环境", "_tmp", "browser_profile_" + (browser_key or "default"))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -210,7 +212,8 @@ def run_cdp_browser(url, vid, browser_key, proxy, timeout):
         print("[浏览器会话] 没找到 %s，请改用默认浏览器或其它浏览器。" % browser_key)
         return False
     port = cdp.pick_port()
-    os.makedirs(PROFILE_DIR, exist_ok=True)
+    profile = profile_dir_of(browser_key)
+    os.makedirs(profile, exist_ok=True)
     print("=" * 56)
     print("[浏览器会话] 正在打开独立的 %s 小窗口（登录态会保留复用）..." % browser_key)
     print("代理：%s" % (proxy or "直连"))
@@ -218,7 +221,7 @@ def run_cdp_browser(url, vid, browser_key, proxy, timeout):
     proc = None
     ws = None
     try:
-        proc = cdp.launch_browser(exe, PROFILE_DIR, port, headless=False, proxy=proxy)
+        proc = cdp.launch_browser(exe, profile, port, headless=False, proxy=proxy, open_url=url)
         if not cdp.wait_cdp(port, 25):
             print("[浏览器会话] 浏览器调试接口未就绪，请关掉已打开的窗口后重试。")
             return False
@@ -253,19 +256,21 @@ def run_cdp_browser(url, vid, browser_key, proxy, timeout):
                 if not hinted:
                     hinted = True
                     print("[浏览器会话] 需要登录/验证：%s" % (data.get("reason") or "请在小窗口完成人机验证"))
-                    print("请在弹出的 %s 窗口里登录或完成验证，完成后工具会自动继续，不用点确定。" % browser_key)
+                    print("请在弹出的 %s 窗口里登录或完成验证，完成后工具会自动继续，不用点确定；"
+                          "本次登录会保存在本机，下次打开免登录。" % browser_key)
             if time.time() - last_tick >= 30:
                 last_tick = time.time()
                 print("[浏览器会话] 仍在等待验证 ... 已等待 %d 秒，不想等可点「停止」。" % int(timeout - (end - time.time())))
         print("[浏览器会话] 等待验证超时（%d 秒），已关闭小窗口。" % timeout)
         return False
     finally:
+        # 先优雅关闭让 Cookie/登录态落盘，再关 WebSocket；绝不能先 taskkill /F
+        cdp.close_browser(proc, ws=ws)
         if ws is not None:
             try:
                 ws.close()
             except Exception:
                 pass
-        cdp.close_browser(proc)
 
 
 def main():

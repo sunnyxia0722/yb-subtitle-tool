@@ -549,8 +549,8 @@ def check_reachable(proxy=None, timeout=6, url=None):
         return False, "无法连接 YouTube（%s）。" % reason
 
 
-def launch_browser(exe, profile_dir, port, headless=False, proxy=None):
-    """用独立 profile + 调试端口启动浏览器，打开 YouTube 登录页。"""
+def launch_browser(exe, profile_dir, port, headless=False, proxy=None, open_url=None):
+    """用独立 profile + 调试端口启动浏览器，默认打开 YouTube 登录页。"""
     os.makedirs(profile_dir, exist_ok=True)
     cmd = [
         exe,
@@ -565,14 +565,41 @@ def launch_browser(exe, profile_dir, port, headless=False, proxy=None):
         cmd.append("--proxy-server=%s" % proxy)
     if headless:
         cmd.append("--headless=new")
-    cmd.append(LOGIN_URL)
+    cmd.append(open_url or LOGIN_URL)
     return subprocess.Popen(cmd, cwd=os.path.dirname(exe))
 
 
-def close_browser(proc):
-    """关闭调试浏览器及其子进程，避免调试端口常开。"""
+def close_browser(proc, ws=None, timeout=8):
+    """优雅关闭调试浏览器：先让浏览器自己退出以落盘 Cookie/登录态，超时再强制结束。
+
+    直接 taskkill /F 会让 Chromium 的 Cookies SQLite / Preferences 来不及 checkpoint，
+    表现就是「明明登录过，下次打开又要重新登录」；这里必须优先走 CDP Browser.close。
+    """
     if proc is None:
         return
+    if ws is not None:
+        try:
+            ws.sock.settimeout(2)
+            ws.call({"id": 999999, "method": "Browser.close"})
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+            return
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2)
+        return
+    except Exception:
+        pass
+    try:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        proc.wait(timeout=3)
+        return
+    except Exception:
+        pass
     try:
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
