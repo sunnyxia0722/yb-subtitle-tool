@@ -928,9 +928,10 @@ class App:
         card1.pack_card(fill="x", pady=(0, 12))
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
-        label(c1, "方式一 · 从浏览器一键读取（推荐）", 11, True).pack(anchor="w")
-        label(c1, "直接读取已登录浏览器的 YouTube Cookie 并保存。若浏览器开着导致锁定，按提示关闭后重试，或用方式二。",
-              9, color=C["muted"]).pack(anchor="w", pady=(4, 10))
+        label(c1, "方式一 · 尝试直接读取浏览器 Cookie", 11, True).pack(anchor="w")
+        label(c1, "Firefox 可直接读取；Chrome / Edge 127+ 启用了应用绑定加密（v20），yt-dlp 官方无法解密，"
+                  "这类浏览器请用下方方式二导出（一次配好长期可用）。",
+              9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 10))
         r1 = tk.Frame(c1, bg=C["card"])
         r1.pack(fill="x")
         self.browser_var = tk.StringVar(value="Chrome")
@@ -938,21 +939,22 @@ class App:
         om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
                      highlightthickness=1, highlightbackground=C["border"])
         om.pack(side="left")
-        self.btn_browser_import = btn(r1, "一键读取并保存 Cookie", self.on_browser_import)
+        self.btn_browser_import = btn(r1, "读取并保存 Cookie", self.on_browser_import)
         self.btn_browser_import.pack(side="left", padx=(8, 0))
-        self.browser_status = label(c1, "", 9, color=C["muted"])
+        self.browser_status = label(c1, "", 9, color=C["muted"], wraplength=820)
         self.browser_status.pack(anchor="w", pady=(8, 0))
 
         card2 = Card(inner)
         card2.pack_card(fill="x", pady=(0, 12))
         c2 = tk.Frame(card2, padx=18, pady=14)
         c2.pack(fill="x")
-        label(c2, "方式二 · 粘贴内容或选择已导出的 cookies.txt", 11, True).pack(anchor="w")
-        label(c2, "把扩展导出的 Netscape cookies.txt 全文粘进下面，或直接选文件；点「保存 Cookie」即生效。",
-              9, color=C["muted"]).pack(anchor="w", pady=(4, 8))
+        label(c2, "方式二 · 扩展导出 cookies.txt（Chrome / Edge 推荐）", 11, True).pack(anchor="w")
+        label(c2, "装一次扩展导出，之后粘贴全文、选文件或点「从下载文件夹读取」即可，自动校验并替换旧 Cookie。",
+              9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         r2 = tk.Frame(c2, bg=C["card"])
         r2.pack(fill="x", pady=(0, 8))
-        btn(r2, "选择 cookies.txt 文件", self.on_pick_cookie_file, primary=False).pack(side="left")
+        btn(r2, "从下载文件夹读取", self.on_pick_download_cookie, primary=False).pack(side="left")
+        btn(r2, "选择 cookies.txt 文件", self.on_pick_cookie_file, primary=False).pack(side="left", padx=(8, 0))
         btn(r2, "清空", self.clear_cookie_text, primary=False).pack(side="left", padx=(8, 0))
         self.cookie_text = tk.Text(c2, height=7, font=("Consolas", 9), relief="flat", bg="#F8FAFC",
                                    fg=C["text"], wrap="none", highlightthickness=1,
@@ -981,6 +983,8 @@ class App:
         r3 = tk.Frame(c3, bg=C["card"])
         r3.pack(fill="x", pady=(10, 0))
         btn(r3, "打开 Cookie 导出扩展（商店）", lambda: webbrowser.open(COOKIE_EXT_URL), primary=False).pack(side="left")
+        btn(r3, "打开 youtube.com/robots.txt",
+            lambda: webbrowser.open("https://www.youtube.com/robots.txt"), primary=False).pack(side="left", padx=8)
         btn(r3, "打开 Cookie 文件夹", lambda: open_folder(COOKIE_DIR), primary=False).pack(side="left", padx=8)
 
     def refresh_cookie_page(self):
@@ -1008,16 +1012,21 @@ class App:
 
     @staticmethod
     def _friendly_browser_error(out):
+        """按 GitHub yt-dlp #7271 / #10927 / #15401 的已知原因给中文诊断。"""
         low = out.lower()
         if "could not copy" in low and "cookie database" in low:
-            return ("浏览器正在运行，Cookie 数据库被锁定。请完全关闭该浏览器后重试，"
-                    "或改用方式二（扩展导出后粘贴 / 选文件）。")
-        if "dpapi" in low or "decrypt" in low:
-            return ("系统拒绝解密该浏览器的 Cookie。请改用方式二：装扩展导出后粘贴 / 选文件。")
+            return ("浏览器正开着、锁住了 Cookie 数据库（yt-dlp #7271）。完全关闭该浏览器后重试；"
+                    "但 Chrome/Edge 127+ 另有应用绑定加密，关掉也常解不开，建议直接用方式二导出。")
+        if "failed to decrypt with dpapi" in low or "dpapi" in low or "decrypt" in low:
+            return ("这是 Chrome/Edge 127+ 的 App-Bound Encryption（v20）保护：登录 Cookie 密钥绑定浏览器自身，"
+                    "yt-dlp 官方已明确不支持（yt-dlp #10927 / #15401），不是本工具故障。"
+                    "请用方式二：装扩展导出 cookies.txt 后点「从下载文件夹读取」或粘贴，一次配好长期可用。")
+        if "could not find" in low and "cookies database" in low:
+            return "没找到该浏览器的 Cookie 数据库：可能没装这个浏览器或没登录过，换一个或直接用方式二。"
         if "no cookies" in low or "not logged" in low:
             return "没读到已登录的 YouTube Cookie，请先在该浏览器登录 YouTube 再试。"
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        return (lines[-1][:120] if lines else "未知错误，请改用方式二导入。")
+        return (lines[-1][:140] if lines else "未知错误，请改用方式二导入。")
 
     def on_browser_import(self):
         if self.running:
@@ -1034,7 +1043,7 @@ class App:
             cmd = [PY, "-m", "yt_dlp", "--cookies-from-browser", browser, "--cookies", tmp]
             try:
                 r = subprocess.run(cmd, cwd=BASE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, timeout=60, env=env)
+                                   stderr=subprocess.STDOUT, timeout=20, env=env)
                 if r.returncode != 0:
                     out = r.stdout.decode("utf-8", "replace")
                     self.q.put(("cookie_status", ("browser", False,
@@ -1054,6 +1063,50 @@ class App:
                     pass
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def on_pick_download_cookie(self):
+        """从系统「下载」文件夹自动找最近导出的 YouTube cookies.txt 并导入。"""
+        dirs = [os.path.expanduser("~/Downloads"), os.path.expanduser("~/下载")]
+        found = []
+        for d in dirs:
+            if not os.path.isdir(d):
+                continue
+            try:
+                for name in os.listdir(d):
+                    if not name.lower().endswith(".txt"):
+                        continue
+                    p = os.path.join(d, name)
+                    if not os.path.isfile(p):
+                        continue
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                            head = f.read(65536)
+                    except Exception:
+                        continue
+                    if auto.is_cookie_text(head, "youtube"):
+                        found.append((auto.file_mtime_ns(p), p))
+            except Exception:
+                continue
+        if not found:
+            self._set_cookie_status(self.cookie_status, False,
+                                    "下载文件夹里没找到刚导出的 YouTube cookies.txt，请确认已导出，或点「选择 cookies.txt 文件」。")
+            return
+        found.sort(reverse=True)
+        path = found[0][1]
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+        except Exception as e:
+            self._set_cookie_status(self.cookie_status, False, "读取文件失败：%s" % str(e)[:100])
+            return
+        self.cookie_text.delete("1.0", "end")
+        self.cookie_text.insert("1.0", txt)
+        ok, msg = auto.install_cookie_text(txt, "youtube")
+        self._set_cookie_status(self.cookie_status, ok,
+                                ("已从「%s」导入：%s" % (os.path.basename(path), msg)) if ok
+                                else ("导入失败：" + msg))
+        if ok:
+            self._after_cookie_installed("下载文件夹/" + os.path.basename(path))
 
     def on_pick_cookie_file(self):
         path = filedialog.askopenfilename(title="选择 cookies.txt",
