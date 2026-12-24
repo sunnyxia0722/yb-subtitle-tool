@@ -1672,7 +1672,11 @@ class App:
         # Secure Preferences 的权限缓存可能滞后，扩展自己上报的版本更权威。
         stale = hit and hit.get("outdated")
         ext_ver = str(st.get("ext_version") or "")
-        if stale and ext_ver and local_ver and ext_helper._ver_tuple(ext_ver) >= ext_helper._ver_tuple(local_ver):
+        # 扩展自己上报的运行版本最权威：磁盘 manifest 虽然已是新版，但浏览器里
+        # 加载的 service worker 可能还是旧代码，必须点「重新加载扩展」才会生效。
+        if ext_ver and local_ver and ext_helper._ver_tuple(ext_ver) < ext_helper._ver_tuple(local_ver):
+            stale = True
+        elif stale and ext_ver and local_ver and ext_helper._ver_tuple(ext_ver) >= ext_helper._ver_tuple(local_ver):
             stale = False
         stale_tip = ""
         if stale:

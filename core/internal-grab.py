@@ -15,6 +15,7 @@ import socket
 import shutil
 import subprocess
 import threading
+import importlib.util
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE") or os.path.join(BASE, "步骤1：输入链接.txt")
@@ -155,6 +156,38 @@ def find_cookie(folder, platform="bilibili"):
         if any(k.lower() in head.lower() for k in keys):
             return f
     return None
+
+
+def ensure_cookie_loadable(path):
+    """保证交给 yt-dlp 的 Cookie 文件能通过 http.cookiejar 解析。
+
+    旧版扩展写出的 Netscape 第 2 列与域名前导点相反，会让 yt-dlp 在加载 Cookie
+    阶段直接抛 CookieLoadError，连方案 4 音频兜底都还没开始下载就失败。
+    这里检测并复制到「运行环境/_tmp/cookies_fixed.txt」修复，不改用户原文件。
+    """
+    if not path or not os.path.isfile(path):
+        return path
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+        spec = importlib.util.spec_from_file_location(
+            "yb_grab_auto", os.path.join(os.path.dirname(os.path.abspath(__file__)), "internal-auto.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fixed = mod.normalize_netscape(raw)
+        if not mod.netscape_parseable(fixed):
+            return path
+        if fixed.strip() == raw.replace("\r\n", "\n").strip():
+            return path
+        tmpdir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "运行环境", "_tmp")
+        os.makedirs(tmpdir, exist_ok=True)
+        out = os.path.join(tmpdir, "cookies_fixed.txt")
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(fixed)
+        return out
+    except Exception:
+        return path
 
 
 def check_cookie(path, platform="bilibili"):
@@ -456,6 +489,10 @@ def diagnose(out, platform):
     # 无字幕轨：明确没字幕，去降级语音识别
     if "no subtitles" in low or "no subtitles for the requested languages" in low:
         return tip("这个视频本身没有可用的字幕轨，改用语音识别从音频转文字。"), True
+    # Cookie 文件格式不合法（旧版扩展把 Netscape 第 2 列写反）：不是登录失效，别让用户重导
+    if "invalid netscape format cookies file" in low or "cookieloaderror" in low or "http.cookiejar bug" in low:
+        return tip("扩展同步的 Cookie 文件格式异常（Netscape 第 2 列与域名前导点不匹配），"
+                   "不是登录失效，也不需要重导 Cookie；点「重新加载扩展」更新即可，本软件已自动规整后重试。"), True
     # Cookie 被浏览器轮换/失效：yt-dlp 明确警告，这是"video unavailable"的常见真因
     if "cookies are no longer valid" in low or ("cookies" in low and "rotated" in low) \
             or ("cookies" in low and ("expired" in low or "invalid" in low)):
@@ -926,7 +963,7 @@ def main():
                 print("       建议确认扩展仍连接并重新同步，或重新导出放进「Cookie」覆盖，再重跑。")
             else:
                 print("[预检] Cookie（%s）：正常（YouTube 登录态已加载）" % src)
-            common += ["--cookies", ck]
+            common += ["--cookies", ensure_cookie_loadable(ck)]
         else:
             print("[预检] Cookie：未配置「Cookie」。")
             print("       公开视频可不配直接抓；若报机器人验证或抓不到，先按使用说明配 Cookie 再跑。")
@@ -940,7 +977,7 @@ def main():
                 print("       建议先去已登录的 B站页面重新导出，原样放进「Cookie」覆盖，再重跑。")
             else:
                 print("[预检] Cookie：正常（B站 登录态已加载）")
-            common += ["--cookies", ck]
+            common += ["--cookies", ensure_cookie_loadable(ck)]
         else:
             print("[预检] Cookie：未配置「Cookie」。")
             print("       B站字幕大多需要登录，建议先按使用说明配 Cookie，否则大概率抓不到。")

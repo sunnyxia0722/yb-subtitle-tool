@@ -19,6 +19,8 @@ import codecs
 import subprocess
 import importlib.util
 import shutil
+import io
+import http.cookiejar
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 PY = sys.executable                       # 包内 python.exe，不碰系统环境
@@ -366,12 +368,51 @@ def ext_cookie_file():
     return EXT_COOKIE_FILE if is_cookie_text(head, "youtube") else None
 
 
+def normalize_netscape(text):
+    """规整 Netscape cookies.txt：第 2 列 domain_specified 必须为 TRUE 当且仅当域名以 '.' 开头。
+
+    http.cookiejar.MozillaCookieJar 与 yt-dlp 都会校验：
+        assert domain_specified == domain.startswith('.')
+    旧版扩展（v1.1.0）把这两者写反，导致整个文件加载失败，连带音频兜底也被拖死。
+    这里以「域名是否带前导点」为准修复第 2 列，并丢弃畸形行，不改动任何 Cookie 值。
+    """
+    out = []
+    for ln in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        s = ln.rstrip()
+        if not s.strip() or s.lstrip().startswith(("#", "$")):
+            out.append(s)
+            continue
+        f = s.split("\t")
+        if len(f) != 7:
+            continue
+        dom = f[0].strip().lower().rstrip(".")
+        if not dom:
+            continue
+        f[0] = dom
+        f[1] = "TRUE" if dom.startswith(".") else "FALSE"
+        out.append("\t".join(f))
+    return "\n".join(out).strip() + "\n"
+
+
+def netscape_parseable(text):
+    """用与 yt-dlp 相同的 http.cookiejar 解析器实测文本能否加载。"""
+    try:
+        jar = http.cookiejar.MozillaCookieJar()
+        jar._really_load(io.StringIO(str(text or "")), "<yb-scribe>", True, True)
+        return True
+    except Exception:
+        return False
+
+
 def validate_cookie_text(text, platform="youtube"):
     """校验用户粘贴/导入的 Cookie 文本，返回 (是否可用, 提示)。"""
     if not text or not text.strip():
         return False, "内容为空，请先粘贴导出文件全文或选择一个 cookies.txt 文件。"
     if "Netscape HTTP Cookie File" not in text:
         return False, "格式不对：需要浏览器扩展导出的 Netscape cookies.txt（首行含 # Netscape HTTP Cookie File）。"
+    text = normalize_netscape(text)
+    if not netscape_parseable(text):
+        return False, "Cookie 文件格式不合法（Netscape 列数与域名前导点不匹配），请重新导出，或点「重新加载扩展」更新扩展。"
     lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     valid = [ln for ln in lines if len(ln.split("\t")) >= 7]
     if not valid:

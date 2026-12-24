@@ -1,7 +1,10 @@
-/* YB Scribe 登录态同步扩展（MV3，v1.1.0）
+/* YB Scribe 登录态同步扩展（MV3，v1.1.1）
  * 只读取当前 profile 的 youtube.com / google.com Cookie，
  * 经配对码校验后推送到本机 127.0.0.1 的 YB Scribe 服务。
  * 不上传外网、不读其它站点、不碰浏览器加密层。
+ *
+ * v1.1.1 修复：Netscape 第 2 列 domain_specified 与域名前导点写反，
+ * 导致 http.cookiejar / yt-dlp 报「invalid Netscape format cookies file」。
  *
  * 同步触发（v1.1.0）：
  *   1) 安装 / 浏览器启动后立即同步一次；
@@ -9,7 +12,7 @@
  *   3) 每 30 秒定时同步一次内容校验（内容无变化不重写文件）。
  * 所有网络请求均带超时，绝不出现「同步中…」永久卡住。
  */
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const PORTS = [38491, 38492, 38493, 38494, 38495, 38496, 38497, 38498, 38499];
 const ALLOW = ['youtube.com', 'google.com', 'youtube-nocookie.com'];
 const LOGIN_KEYS = ['SAPISID', 'HSID', 'SSID', 'LOGIN_INFO',
@@ -48,13 +51,18 @@ function toNetscape(cookies) {
   ];
   let loggedIn = false;
   for (const c of cookies) {
-    const d = String(c.domain || '').toLowerCase();
+    const raw = String(c.domain || '').toLowerCase();
+    const d = raw.replace(/^\.+/, '');
     if (!ALLOW.some(suf => d === suf || d.endsWith('.' + suf))) continue;
     if (LOGIN_KEYS.includes(c.name)) loggedIn = true;
-    const hostOnly = d.startsWith('.') ? 'FALSE' : 'TRUE';
+    // Netscape 第 2 列 domain_specified（包含子域）必须为 TRUE 当且仅当第 1 列域名以 '.' 开头。
+    // Chrome 的 hostOnly=true 表示仅限该主机 -> FALSE；域 Cookie -> TRUE 且加前导点。
+    const hostOnly = c.hostOnly === true || (c.hostOnly === undefined && !raw.startsWith('.'));
+    const domainSpecified = hostOnly ? 'FALSE' : 'TRUE';
+    const dom = hostOnly ? d : ('.' + d);
     const secure = c.secure ? 'TRUE' : 'FALSE';
     const expiry = c.expirationDate ? Math.floor(c.expirationDate) : 0;
-    lines.push([d, hostOnly, clean(c.path || '/'), secure, String(expiry),
+    lines.push([dom, domainSpecified, clean(c.path || '/'), secure, String(expiry),
       clean(c.name), clean(c.value)].join('\t'));
   }
   return { text: lines.join('\n') + '\n', loggedIn, count: lines.length - 3 };

@@ -166,7 +166,8 @@ class _Handler(BaseHTTPRequestHandler):
                           ext_at=time.time())
             self._json({"ok": True})
             return
-        text = str(data.get("text") or "")
+        # 先规整 Netscape 第 2 列（旧版扩展写反过），再校验；绝不让坏文件落盘
+        text = auto.normalize_netscape(str(data.get("text") or ""))
         # 只认 YouTube 登录态，避免空 Cookie / 其它站点把已配置的有效 Cookie 冲掉
         ok, msg = auto.validate_cookie_text(text, "youtube")
         if not ok:
@@ -188,6 +189,26 @@ class _Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "msg": msg, "count": count})
 
 
+def repair_ext_cookie_file():
+    """启动/同步前就地修复旧版扩展留下的坏格式文件，避免 yt-dlp 加载失败。"""
+    try:
+        with open(EXT_COOKIE_FILE, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read()
+    except Exception:
+        return False
+    fixed = auto.normalize_netscape(raw)
+    if raw.replace("\r\n", "\n").strip() == fixed.strip():
+        return True
+    if not auto.netscape_parseable(fixed):
+        return False
+    try:
+        with open(EXT_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(fixed)
+        return True
+    except Exception:
+        return False
+
+
 def start():
     """启动本机回环桥接服务（幂等，失败不影响主程序）。返回实际监听端口或 None。"""
     global _server, _thread
@@ -195,6 +216,7 @@ def start():
         if _server is not None:
             return _server.server_address[1]
         pair_code()
+        repair_ext_cookie_file()
         for port in PORTS:
             try:
                 srv = _Server(("127.0.0.1", port), _Handler)
