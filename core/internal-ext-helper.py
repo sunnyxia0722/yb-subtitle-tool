@@ -6,7 +6,8 @@ Chrome / Edge 不允许外部程序直接把扩展装进日常 profile（--load-
 user-data-dir 无效，企业策略要写注册表且需管理员），所以最后一步必须由用户在
 「加载已解压的扩展程序」时选一次文件夹。本模块把这一步也自动化掉：
 
-1. 用浏览器 exe 直接打开 chrome://extensions 或 edge://extensions；
+1. 激活目标浏览器窗口，在地址栏直接输入 chrome://extensions 或 edge://extensions
+   （Chrome 已运行时命令行传 chrome:// 会被静默忽略，必须走地址栏）；
 2. 通过 Windows UI Automation 按**控件名称精确匹配**，自动打开「开发者模式」开关
    并点击「加载已解压的扩展程序」按钮（绝不按坐标盲点，绝不点「移除」等按钮）；
 3. 把包内「扩展」文件夹路径复制到剪贴板，并后台监听 Windows 原生「选择文件夹」
@@ -20,6 +21,7 @@ user-data-dir 无效，企业策略要写注册表且需管理员），所以最
 """
 import ctypes
 import os
+import re
 import subprocess
 import threading
 import time
@@ -27,14 +29,34 @@ from ctypes import wintypes
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXT_DIR = os.path.join(BASE, "扩展")
-DIALOG_TITLES = ("选择文件夹", "Select Folder", "浏览文件夹", "Browse For Folder")
+DIALOG_TITLES = ("选择文件夹", "Select Folder", "浏览文件夹", "Browse For Folder",
+                 "选择扩展程序目录", "选择扩展程序", "Select Extension Directory")
 WM_SETTEXT = 0x000C
 WM_COMMAND = 0x0111
 BM_CLICK = 0x00F5
 IDOK = 1
+SW_RESTORE = 9
+VK_MENU = 0x12
+VK_CONTROL = 0x11
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
+KEYEVENTF_KEYUP = 0x0002
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
 
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+# SetClipboardData 的参数在 64 位下必须显式声明为指针，否则句柄会被截断
+user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+user32.SetClipboardData.restype = wintypes.HANDLE
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = wintypes.HANDLE
+kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+kernel32.GlobalUnlock.restype = wintypes.BOOL
 
 
 def _text(hwnd):
@@ -90,18 +112,23 @@ def fill_folder_dialog(dlg, path):
     """把路径填进文件夹选择对话框并确认，返回是否成功发出操作。"""
     if not os.path.isdir(path):
         return False
-    edits = []
-    buttons = []
-    for h in _children(dlg):
-        cls = _class(h)
-        if cls == "Edit":
-            edits.append(h)
-        elif cls == "Button":
-            buttons.append(h)
+    children = _children(dlg)
+    edits = [h for h in children if _class(h) == "Edit"]
+    buttons = [h for h in children if _class(h) == "Button"]
     if not edits:
         return False
-    # 优先选可编辑的路径框：一般是最后一个 Edit（Win11 新对话框里第一个是搜索框）
-    target = edits[-1]
+    # 精确定位「文件夹:」/「Folder:」静态标签紧随其后的 Edit；
+    # 不能用最后一个 Edit（那是地址栏或搜索框），也不盲目用第一个。
+    target = None
+    for i, h in enumerate(children[:-1]):
+        if _class(h) == "Static" and _text(h).strip().rstrip(":：") in ("文件夹", "Folder"):
+            for nxt in children[i + 1:]:
+                if _class(nxt) == "Edit":
+                    target = nxt
+                    break
+            break
+    if target is None:
+        target = edits[0]
     user32.SendMessageW(target, WM_SETTEXT, 0, ctypes.c_wchar_p(path))
     for b in buttons:
         t = _text(b)
@@ -155,10 +182,146 @@ PROC_NAMES = {
 }
 
 
+def _proc_ids(procname):
+    """用 tasklist 取指定进程名的全部 PID（只读）。"""
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FI", "IMAGENAME eq %s.exe" % procname, "/FO", "CSV", "/NH"],
+            creationflags=0x08000000, timeout=8)
+        text = out.decode("gbk", "replace")
+        return {int(m.group(1)) for m in re.finditer(r'"[^"]+","(\d+)"', text)}
+    except Exception:
+        return set()
+
+
+def _browser_windows(procname):
+    """找出目标浏览器的可见顶层窗口句柄。"""
+    pids = _proc_ids(procname)
+    if not pids:
+        return []
+    out = []
+
+    def cb(h, _l):
+        if not user32.IsWindowVisible(h):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value in pids and _text(h):
+            out.append(h)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    fg = user32.GetForegroundWindow()
+    # 用户当前正在看的窗口最优先，其次主窗口类名，隐藏消息窗口排后
+    out.sort(key=lambda h: (0 if h == fg else 1,
+                            0 if _class(h).startswith(("Chrome_WidgetWin", "QBrowser")) else 1,
+                            len(_text(h))))
+    return out
+
+
+def _activate(hwnd):
+    """把浏览器窗口切到前台（绕过 Windows 前台锁）。"""
+    user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.keybd_event(VK_MENU, 0, 0, 0)
+    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+    fg = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = False
+    if fg_tid and fg_tid != cur_tid:
+        try:
+            attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        except Exception:
+            attached = False
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+    time.sleep(0.25)
+
+
+def _set_clipboard_text(text):
+    """用 Win32 API 写入 Unicode 剪贴板（后台线程可用，不依赖 tkinter）。"""
+    data = text.encode("utf-16-le") + b"\x00\x00"
+    if not user32.OpenClipboard(None):
+        return False
+    h = None
+    try:
+        user32.EmptyClipboard()
+        h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not h:
+            return False
+        ptr = kernel32.GlobalLock(h)
+        if not ptr:
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        kernel32.GlobalUnlock(h)
+        ptr = None
+        if not user32.SetClipboardData(CF_UNICODETEXT, h):
+            return False
+        h = None  # 已交给系统管理
+        return True
+    finally:
+        if h:
+            kernel32.GlobalFree(h)
+        user32.CloseClipboard()
+
+
+def _tap(vk):
+    user32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.04)
+    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.08)
+
+
+def _ctrl_tap(vk):
+    user32.keybd_event(VK_CONTROL, 0, 0, 0)
+    time.sleep(0.04)
+    _tap(vk)
+    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.18)
+
+
+def _navigate_ext_page(hwnd, url):
+    """激活浏览器窗口后在地址栏输入 chrome://extensions 并回车。"""
+    _activate(hwnd)
+    _set_clipboard_text(url)
+    _tap(VK_ESCAPE)          # 先关掉 Chrome 三点菜单等浮层
+    _ctrl_tap(ord("L"))      # 聚焦地址栏
+    _ctrl_tap(ord("V"))      # 粘贴内部 URL（避免输入法干扰）
+    _tap(VK_RETURN)
+    time.sleep(1.8)
+
+
 def open_ext_page(browser_key, exe):
-    """用浏览器进程直接打开扩展管理页，绕开 Windows 不识别 chrome:// 的问题。"""
+    """打开扩展管理页。
+
+    Chrome 已运行时，命令行传 chrome://extensions 会被静默忽略（只激活旧窗口），
+    所以必须切到浏览器窗口、在地址栏输入内部 URL。
+    """
     url = EXT_PAGES.get(browser_key, "chrome://extensions")
-    subprocess.Popen([exe, url], cwd=os.path.dirname(exe))
+    procname = PROC_NAMES.get(browser_key, "chrome")
+    hwnds = _browser_windows(procname)
+    if not hwnds:
+        try:
+            subprocess.Popen([exe], cwd=os.path.dirname(exe))
+        except Exception:
+            return False
+        for _ in range(30):
+            time.sleep(0.5)
+            hwnds = _browser_windows(procname)
+            if hwnds:
+                break
+    if not hwnds:
+        return False
+    hwnd = hwnds[0]
+    _navigate_ext_page(hwnd, url)
+    if not any(k in _text(hwnd) for k in ("扩展", "Extensions", "扩展程序")):
+        # 偶尔首次按键丢失，再补一次
+        _navigate_ext_page(hwnd, url)
+    return True
 
 
 def reveal_extension_dir():
@@ -184,8 +347,8 @@ $ErrorActionPreference = 'Stop'
 [void][System.Reflection.Assembly]::LoadWithPartialName('UIAutomationTypes')
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $trueCond = [System.Windows.Automation.Condition]::TrueCondition
-$devNames = @('开发者模式', '开发人员模式', 'Developer mode')
-$loadNames = @('加载已解压的扩展程序', '加载解压缩的扩展', 'Load unpacked')
+$devNames = @('开发者模式', '开发人员模式', '开发模式', 'Developer mode')
+$loadNames = @('加载已解压的扩展程序', '加载已解压扩展', '加载解压缩的扩展', '加载未打包的扩展程序', 'Load unpacked')
 
 function Find-ExtControls {
     $dev = $null; $load = $null
@@ -267,7 +430,8 @@ def auto_click_ext_page(browser_key, timeout=25):
         return False, "自动点击不可用（%s）" % str(e)[:80]
     if "LOAD_CLICKED" in out:
         return True, "已自动开启「开发者模式」并点「加载已解压的扩展程序」，文件夹路径正在自动填入…"
-    return False, ("没能在浏览器里自动定位按钮，请手动点扩展页右上角「开发者模式」→ 左上角「加载已解压的扩展程序」；"
+    return False, ("扩展页已打开，但自动点击没命中；请点【扩展页右上角】的「开发者模式」开关"
+                   "（不是 Chrome 右上角三点菜单）→ 再点页面左上角「加载已解压的扩展程序」；"
                    "路径已复制好，文件夹选择框会自动填入（或按 Ctrl+V 回车）")
 
 
@@ -281,18 +445,22 @@ def start_one_click(browser_key, exe, set_clipboard=None, on_status=None):
         if on_status:
             on_status("没找到包内「扩展」文件夹，请检查绿色版是否完整解压。")
         return False
-    if set_clipboard:
-        try:
-            set_clipboard(EXT_DIR)
-        except Exception:
-            pass
-
     def worker():
         try:
-            open_ext_page(browser_key, exe)
+            opened = open_ext_page(browser_key, exe)
         except Exception as e:
             if on_status:
                 on_status("打开扩展页失败：%s" % str(e)[:100])
+            return
+        # 打开扩展页时用剪贴板输入了内部 URL，这里把扩展文件夹路径放回去
+        if set_clipboard:
+            try:
+                set_clipboard(EXT_DIR)
+            except Exception:
+                pass
+        if not opened:
+            if on_status:
+                on_status("没找到浏览器窗口，请手动在地址栏输入 chrome://extensions 后开启开发者模式。")
             return
         if on_status:
             on_status("已打开扩展页，正在自动开启「开发者模式」并点「加载已解压的扩展程序」…")

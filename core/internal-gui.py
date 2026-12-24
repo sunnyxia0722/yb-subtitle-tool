@@ -1667,7 +1667,7 @@ class App:
         for step in (
             "1. 在下拉框选你已登录 YouTube 的浏览器（已自动标注推荐），点「一键安装扩展」",
             "2. 自动打开该浏览器扩展页、尝试自动点「开发者模式」和「加载已解压的扩展程序」、自动填好路径",
-            "3. 若界面没被自动点中：手动点右上角「开发者模式」→ 左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
+            "3. 若界面没被自动点中：点【扩展页右上角】的「开发者模式」开关（不是 Chrome 三点菜单）→ 页面左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
             "4. 扩展图标出现 ✓ 即同步成功；不想用了点「卸载扩展」→ 扩展页点一次「移除」",
         ):
             label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
@@ -1807,17 +1807,17 @@ class App:
         """直接用对应浏览器 exe 打开扩展管理页。
 
         Windows 的 ShellExecute 不认识 chrome:// / edge:// 协议，交给 webbrowser.open
-        会报「无法打开此 'chrome' 链接，你的设备需要一个新应用才能打开此链接」。
-        必须把内部 URL 直接传给浏览器进程，且 Chrome/Edge 的 scheme 各自不同。
+        会报「无法打开此 'chrome' 链接，你的设备需要一个新应用才能打开此链接」；
+        而 Chrome 已运行时命令行传 chrome:// 也会被静默忽略，所以由 ext_helper
+        切到浏览器窗口、在地址栏直接输入内部 URL。
         """
         keys = [browser_key] if browser_key else [k for _, k, _, mode, _ in self.window_browsers if mode == "cdp"]
         for key in keys:
             exe = cdp.find_browser(key)
             if not exe:
                 continue
-            url = ext_helper.EXT_PAGES.get(key, "chrome://extensions")
             try:
-                subprocess.Popen([exe, url], cwd=os.path.dirname(exe))
+                ext_helper.open_ext_page(key, exe)
                 return
             except Exception:
                 continue
