@@ -158,10 +158,11 @@ def main():
     print("文字稿：", txt_path)
     print("格式与链接抓取一致，可直接全选复制粘给 AI。")
     print("=" * 56)
-    try:
-        os.startfile(OUT_DIR)
-    except Exception:
-        pass
+    if os.environ.get("YB_SCRIBE_NO_OPEN") != "1":
+        try:
+            os.startfile(OUT_DIR)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

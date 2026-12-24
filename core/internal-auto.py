@@ -112,9 +112,10 @@ def _emit_bytes(chunk):
         pass
 
 
-def try_engine(script, label, extra_args=None):
+def try_engine(script, label, extra_args=None, env=None):
     """运行一个引擎；返回 (是否出稿, 新文件路径)。输出实时透传并收集，供失败时诊断。
-    extra_args: 传给引擎的额外命令行参数（如 --no-asr、--asr-only）。"""
+    extra_args: 传给引擎的额外命令行参数（如 --no-asr、--asr-only）。
+    env: 可选环境变量覆盖（GUI 传 YB_SCRIBE_NO_OPEN=1 禁止引擎自动弹文件夹）。"""
     global _active_proc, _last_output, _stop_requested
     print("\n" + "-" * 56)
     print("正在尝试：%s" % label)
@@ -125,7 +126,7 @@ def try_engine(script, label, extra_args=None):
     proc = None
     try:
         proc = subprocess.Popen(cmd, cwd=BASE, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, bufsize=0)
+                                stderr=subprocess.STDOUT, bufsize=0, env=env)
         _active_proc = proc
         while True:
             chunk = proc.stdout.read(4096)
@@ -188,17 +189,29 @@ def cleanup_stale():
     return removed
 
 
+def _cookie_keys(platform):
+    """识别各平台 Cookie 的关键词。Google 新版用 __Secure- 前缀，老版是 SAPISID/HSID；两代都认。"""
+    # 只认登录态凭证：VISITOR_INFO1_LIVE / PREF / YSC 等匿名 Cookie 不算已登录
+    return ("SESSDATA", "DedeUserID", "bili_jct") if platform == "bilibili" \
+        else ("SAPISID", "HSID", "SSID", "LOGIN_INFO",
+              "__Secure-3PAPISID", "__Secure-3PSID", "__Secure-1PAPISID",
+              "__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PSIDTS",
+              "__Secure-3PSIDCC", "__Secure-1PSIDCC", "__Secure-BUCKET")
+
+
+def is_cookie_text(text, platform="youtube"):
+    """判断一段文本是不是目标平台的 Netscape cookies.txt。"""
+    if "Netscape HTTP Cookie File" not in text:
+        return False
+    low = text.lower()
+    return any(k.lower() in low for k in _cookie_keys(platform))
+
+
 def cookie_file(platform):
     """找出「Cookie」文件夹里最新修改的有效 Cookie 文件，返回路径或 None。
     多份 Cookie 时按修改时间最新优先，避免旧文件挡住新导出的文件。"""
     if not os.path.isdir(COOKIE_DIR):
         return None
-    # Google 新版 Cookie 用 __Secure- 前缀（如 __Secure-3PAPISID），老版是 SAPISID/HSID；两代都认
-    keys = ("SESSDATA", "DedeUserID", "bili_jct") if platform == "bilibili" \
-        else ("SAPISID", "HSID", "SSID", "LOGIN_INFO",
-              "__Secure-3PAPISID", "__Secure-3PSID", "__Secure-1PAPISID",
-              "__Secure-1PSID", "__Secure-3PSIDTS", "__Secure-1PSIDTS",
-              "VISITOR_INFO1_LIVE", "youtube.com")
     best, best_m = None, -1
     for name in os.listdir(COOKIE_DIR):
         p = os.path.join(COOKIE_DIR, name)
@@ -209,13 +222,56 @@ def cookie_file(platform):
                 head = f.read(65536)
         except Exception:
             continue
-        if "Netscape HTTP Cookie File" not in head:
-            continue
-        if any(k.lower() in head.lower() for k in keys):
+        if is_cookie_text(head, platform):
             m = file_mtime_ns(p)
             if m > best_m:
                 best, best_m = p, m
     return best
+
+
+def validate_cookie_text(text, platform="youtube"):
+    """校验用户粘贴/导入的 Cookie 文本，返回 (是否可用, 提示)。"""
+    if not text or not text.strip():
+        return False, "内容为空，请先粘贴导出文件全文或选择一个 cookies.txt 文件。"
+    if "Netscape HTTP Cookie File" not in text:
+        return False, "格式不对：需要浏览器扩展导出的 Netscape cookies.txt（首行含 # Netscape HTTP Cookie File）。"
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    valid = [ln for ln in lines if len(ln.split("\t")) >= 7]
+    if not valid:
+        return False, "文件里没有有效的 Cookie 记录，请重新导出。"
+    if not any(k.lower() in text.lower() for k in _cookie_keys(platform)):
+        pname = "B站" if platform == "bilibili" else "YouTube"
+        return False, "这份是别的网站/未登录状态的 Cookie，没找到 %s 登录凭证，请先在浏览器登录 %s 再导出。" % (pname, pname)
+    return True, "校验通过：识别到 %d 条 Cookie 记录" % len(valid)
+
+
+def install_cookie_text(text, platform="youtube"):
+    """把图形界面导入的 Cookie 写入包内「Cookie」文件夹，并替换该平台旧文件，
+    避免多份旧 Cookie 抢优先级。返回 (是否成功, 提示)。"""
+    ok, msg = validate_cookie_text(text, platform)
+    if not ok:
+        return False, msg
+    os.makedirs(COOKIE_DIR, exist_ok=True)
+    for name in os.listdir(COOKIE_DIR):
+        p = os.path.join(COOKIE_DIR, name)
+        if not os.path.isfile(p) or "说明" in name:
+            continue
+        try:
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(65536)
+        except Exception:
+            continue
+        if is_cookie_text(head, platform):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    dest = os.path.join(COOKIE_DIR, "www.%s_cookies.txt" %
+                        ("bilibili.com" if platform == "bilibili" else "youtube.com"))
+    # 统一 LF 换行，避免扩展导出的 CRLF 在 yt-dlp 下出现兼容问题
+    with open(dest, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text.replace("\r\n", "\n").strip() + "\n")
+    return True, "已保存为 %s（%s）" % (os.path.basename(dest), msg)
 
 
 def cookie_ready(platform):
@@ -418,10 +474,11 @@ def process(url):
         print("完成！文字稿已生成：")
         print(result)
         print("=" * 56)
-        try:
-            os.startfile(OUT_DIR)
-        except Exception:
-            pass
+        if os.environ.get("YB_SCRIBE_NO_OPEN") != "1":
+            try:
+                os.startfile(OUT_DIR)
+            except Exception:
+                pass
     elif not _stop_requested:
         manual_fallback(platform)
     return ok, result

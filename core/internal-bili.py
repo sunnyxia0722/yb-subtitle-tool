@@ -262,10 +262,11 @@ def main():
     print("完成！共 %d 句（全程未下载音频）" % n)
     print("文字稿：", txt_path)
     print("=" * 56)
-    try:
-        os.startfile(OUT_DIR)
-    except Exception:
-        pass
+    if os.environ.get("YB_SCRIBE_NO_OPEN") != "1":
+        try:
+            os.startfile(OUT_DIR)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
