@@ -14,6 +14,7 @@ import time
 import socket
 import shutil
 import subprocess
+import threading
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 LINK_FILE = os.path.join(BASE, "步骤1：输入链接.txt")
@@ -260,7 +261,7 @@ def fetch_title(url, common):
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         r = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=env, timeout=25)
+                           encoding="utf-8", errors="replace", env=env, timeout=10)
         for line in (r.stdout or "").splitlines():
             line = line.strip()
             if line and "ERROR" not in line.upper():
@@ -368,21 +369,59 @@ def build_sub_cmd(url, common, client):
 
 
 def run(cmd):
+    """实时透传 yt-dlp 输出，避免几十秒静默看起来像卡死；同时保留 30 秒硬超时。"""
     print("\n>>> 正在请求，请稍候 ...")
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.Popen(cmd, cwd=BASE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env)
+    chunks = []
+    timed_out = False
+
+    def _pump():
+        try:
+            fd = proc.stdout.fileno()
+            while True:
+                buf = os.read(fd, 8192)
+                if not buf:
+                    break
+                chunks.append(buf)
+                try:
+                    sys.stdout.buffer.write(buf)
+                    sys.stdout.buffer.flush()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_pump, daemon=True)
+    reader.start()
     try:
-        r = subprocess.run(cmd, cwd=BASE, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=env, timeout=30)
+        proc.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        class _TimeoutResult:
-            stdout = ""
-            stderr = "ERROR: 单次字幕请求超过 30 秒（网络或代理卡住），自动换下一种方案。"
-        r = _TimeoutResult()
-        print("    " + r.stderr)
-    # yt-dlp 的"无字幕/限流/区域限制"等关键信息可能在 stdout 也可能在 stderr，合并保留
-    r.all_output = (r.stdout or "") + "\n" + (r.stderr or "")
-    return r
+        timed_out = True
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    reader.join(timeout=3)
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+    out = b"".join(chunks).decode("utf-8", "replace")
+    if timed_out:
+        out += "\nERROR: 单次字幕请求超过 30 秒（网络或代理卡住），自动换下一种方案。"
+        print("    " + out.strip().splitlines()[-1])
+    class _Result:
+        stdout = out
+        stderr = ""
+        all_output = out
+    return _Result()
 
 
 def diagnose(out, platform):
@@ -429,12 +468,12 @@ def diagnose(out, platform):
 
     # ---- YouTube 专属 ----
     if platform == "youtube":
-        # 反爬机器人验证：IP 信誉问题。已自动轮换过全部客户端指纹仍失败才走到这里。
+        # 反爬机器人验证：主要是出口 IP 信誉问题，Cookie 合法也可能被拦。
         if "sign in to confirm" in low or "not a bot" in low:
-            return tip("YouTube 判定当前请求是机器人，已自动换过 5 种客户端身份仍被拦。"
-                       "按顺序试：① 先确认已在「Cookie」文件夹放了登录 Cookie（最有效，见使用说明）；"
-                       "② 仍不行就换一个代理节点（尽量选住宅/家宽 IP）或换网络；"
-                       "③ 实在不行手动复制视频字幕粘给 AI 分析，一样能用。"), False
+            return tip("YouTube 判定当前代理出口 IP 是机器人（Cookie 合法也可能被拦，换指纹无效）。"
+                       "优先换一个代理节点（尽量选住宅/家宽 IP）或换网络后重试；"
+                       "其次确认「Cookie」文件夹已放有效登录 Cookie；"
+                       "实在不行手动复制视频字幕粘给 AI 分析，一样能用。"), False
         if "drm" in low or "protected" in low:
             return tip("这个视频受版权保护（DRM 加密），字幕和音频都被锁住，任何工具都拿不到——换节点、重跑、加 Cookie 都没用。"
                        "只能手动复制视频上显示的字幕，或自己听写，再粘给 AI 分析。"), False
@@ -907,6 +946,11 @@ def main():
             last_out = r.all_output
             subs = get_subs()
             if subs:
+                break
+            # 出口 IP 被 YouTube 判机器人时，换指纹/重导 Cookie 都无用，立即停止轮换，避免白等一分钟
+            if platform == "youtube" and ("sign in to confirm" in last_out.lower()
+                                          or "not a bot" in last_out.lower()):
+                print("    [判断] 当前出口 IP 被 YouTube 判为机器人，换客户端指纹无效，直接切换下一方案。")
                 break
             # 只有"视频本身硬故障"才停止轮换；被拦/格式不支持/网络抖动都换下一个指纹试。
             if platform == "youtube" and not is_hard_failure(last_out) and idx < len(clients) - 1:

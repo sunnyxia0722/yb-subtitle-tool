@@ -1084,7 +1084,8 @@ class App:
     def push_log(self, s):
         s = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", s)
         if "\r" in s:
-            s = s.split("\r")[-1]
+            # 进度条用 \r 覆盖同一行，只裁每行自己的 \r 之前内容，避免整块日志被截断
+            s = "\n".join(ln.split("\r")[-1] for ln in s.split("\n"))
         if s:
             self.q.put(("log", s))
             status = self._status_from_log(s)
