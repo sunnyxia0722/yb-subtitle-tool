@@ -43,6 +43,11 @@ os.environ["TMP"] = TMP_DIR
 os.environ["TEMP"] = TMP_DIR
 os.environ["TMPDIR"] = TMP_DIR
 os.environ["XDG_CACHE_HOME"] = os.path.join(MODEL_DIR, "cache")
+# 外部程序（如某些 IDE/沙箱）会注入 NODE_OPTIONS 强制 node 预加载 shim，
+# 与 yt-dlp 给 node 加的 --permission（禁止读任意文件）冲突，导致 JS 挑战求解报
+# ERR_ACCESS_DENIED。绿色版自包含 node.exe，清空这两个注入变量即可彻底隔离。
+os.environ.pop("NODE_OPTIONS", None)
+os.environ.pop("NODE_PATH", None)
 
 # ---- CPU 线程自动检测（SenseVoice 语音识别用）----
 # 根据用户电脑逻辑核数动态决定，取一半算力——既快又不卡电脑。
@@ -91,6 +96,36 @@ def js_runtime_arg():
     if not JS_RUNTIME:
         return None
     return "node:" + JS_RUNTIME if os.path.isabs(JS_RUNTIME) else JS_RUNTIME
+
+
+# yt-dlp 的 YouTube 播放器 JS 挑战（n / sig）需要配套的 yt-dlp-ejs 求解器脚本。
+# pip 装的 yt-dlp 默认不带它；缺了会报 "Remote component challenge solver script
+# was skipped" + "n challenge solving failed" + "Requested format is not available"
+#（表现：只剩 storyboard 图片，字幕和音频全拿不到）。绿色版内置匹配版本 wheel，
+# 缺失时离线自动补装，不依赖用户网络、不写用户目录。
+EJS_WHEEL = os.path.join(ENV_DIR, "optional", "yt_dlp_ejs-0.9.0-py3-none-any.whl")
+
+
+def ensure_ejs_solver():
+    """确保 yt-dlp-ejs 可用；缺失时用包内 wheel 离线补装。返回 (是否可用, 说明)。"""
+    try:
+        import yt_dlp_ejs  # noqa: F401
+        return True, ""
+    except ImportError:
+        pass
+    if not os.path.isfile(EJS_WHEEL):
+        return False, "包内缺少 yt-dlp-ejs 求解器（runtime/optional/ 下没有 wheel）"
+    try:
+        r = subprocess.run(
+            [PY, "-m", "pip", "install", "--no-deps", "--no-index", EJS_WHEEL],
+            cwd=BASE, capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode == 0:
+            import yt_dlp_ejs  # noqa: F401
+            return True, "已用包内离线组件补装 yt-dlp-ejs"
+    except Exception as e:
+        return False, "补装 yt-dlp-ejs 失败：%s" % str(e)[:100]
+    return False, "补装 yt-dlp-ejs 失败（pip 返回 %s）" % r.returncode
 
 
 def get_proxy():
@@ -528,9 +563,16 @@ def diagnose(out, platform):
         if "drm" in low or "protected" in low:
             return tip("这个视频受版权保护（DRM 加密），字幕和音频都被锁住，任何工具都拿不到——换节点、重跑、加 Cookie 都没用。"
                        "只能手动复制视频上显示的字幕，或自己听写，再粘给 AI 分析。"), False
+        # 播放器 JS 挑战求解器缺失/被拦截：这是"只剩图片、Requested format is not available"的真正成因之一
+        if ("remote component challenge solver" in low or "n challenge solving failed" in low
+                or "signature solving failed" in low or "no supported javascript runtime" in low
+                or "err_access_denied" in low):
+            return tip("YouTube 播放器 JS 挑战没解出来（包内 yt-dlp-ejs 求解器或 node 运行时异常），"
+                       "导致音视频格式被全部剥掉只剩图片；不是视频没了，也不是 Cookie 失效。"
+                       "请确认 runtime 文件夹完整，软件会尝试在线自动更新求解器。"), True
         if "requested format is not available" in low or "format is not available" in low:
-            return tip("当前客户端没拿到可用格式（常由失效 Cookie 或出口 IP 引起，不是视频没了）。"
-                       "下面尝试从音频转文字；若仍失败，请重新导出 Cookie 或换代理节点。"), True
+            return tip("当前客户端没拿到可用格式（JS 挑战未解出、出口 IP 受限或登录态异常，不是视频没了）。"
+                       "下面尝试从音频转文字；若仍失败，请换代理节点。"), True
         if "members only" in low or "premium member" in low or "join this channel" in low:
             return tip("这是 YouTube 频道会员专属视频，需要该频道会员权限才能抓到。"), False
         if "page needs to be reloaded" in low or "unplayable" in low:
@@ -583,8 +625,13 @@ def diagnose_audio(out, platform):
         return tip("网络请求失败，检查代理是否开启、节点是否可用，稍后重试。")
     if "429" in low or "too many requests" in low:
         return tip("被网站限流了，稍等几分钟再试，或换个时间。")
+    if ("remote component challenge solver" in low or "n challenge solving failed" in low
+            or "signature solving failed" in low or "err_access_denied" in low):
+        return tip("YouTube 播放器 JS 挑战没解出来（yt-dlp-ejs 求解器或 node 运行时异常），"
+                   "音频格式因此全被剥掉；不是音频兜底失效，也不是 Cookie 失效。"
+                   "请确认 runtime 文件夹完整，软件会尝试在线自动更新求解器。")
     if "format is not available" in low:
-        return tip("音频格式不可用（常见于出口 IP 或登录态问题）。换个代理节点，或重新导出 Cookie 后再试。")
+        return tip("音频格式不可用（JS 挑战未解出或出口 IP 受限）。换一个代理节点后再试，不必反复重导 Cookie。")
     # ---- 兜底 ----
     return tip("音频下载失败，可把运行日志截图发来排查，或走下面的手动方式。")
 
@@ -911,6 +958,12 @@ def transcribe_audio(audio_path, txt_path, url):
 def importlib_missing():
     try:
         import yt_dlp  # noqa: F401
+        ok, msg = ensure_ejs_solver()
+        if ok:
+            if msg:
+                print("[自检] " + msg + "。")
+        else:
+            print("[自检] " + msg + "；YouTube 播放器 JS 挑战可能解不出。")
         return False
     except ImportError:
         print("\n[提示] 包内的抓字幕组件 yt-dlp 缺失。")
@@ -946,6 +999,9 @@ def main():
     common = []
     if platform == "youtube":
         print("平台：YouTube")
+        # 内置 ejs:0.9.0 保证离线可用；允许在线时从官方仓库自动取最新挑战求解器，
+        # 跟不上 YouTube 播放器更新时自动自愈（网络不通会自动回退内置，不报错）。
+        common += ["--remote-components", "ejs:github"]
         proxy = get_proxy()
         if proxy:
             print("代理：", proxy)

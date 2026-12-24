@@ -219,7 +219,8 @@ YouTube 自带的 AI 总结给不了完整字幕文件，也没法按你的框�
   备用步骤（前两步失败才用）.bat  兜底：平时用不到，只有自动抓不到时才手动整理复制的字幕
   使用说明.txt                就是你正在看的这份
   core                       工具的内核（6 个 py 程序都收在这里），别删别动
-  （runtime 里面的 JS运行时/node.exe 是破解 YouTube 校验用的，别单独删）
+  （runtime 里面的 JS运行时/node.exe 和 yt-dlp-ejs 求解器是解 YouTube 播放器校验用的，
+   runtime/optional 里还备了一份离线安装包，别单独删；缺了会只剩图片、音频也下不了）
 
 
 【工具归工具，AI 归 AI】

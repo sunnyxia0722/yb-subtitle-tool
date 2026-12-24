@@ -55,10 +55,11 @@
 2. 打开 cmd，执行：
 
 ```
-pip install yt-dlp sherpa-onnx onnxruntime av -i https://pypi.tuna.tsinghua.edu.cn/simple
+pip install "yt-dlp==2026.12.12" "yt-dlp-ejs==0.9.0" sherpa-onnx onnxruntime av -i https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 - `yt-dlp`：抓字幕必需。
+- `yt-dlp-ejs`：YouTube 播放器 JS 挑战（n / sig）求解器，**必须与 yt-dlp 版本匹配**（见 yt-dlp 的 `pyproject.toml`）。缺了它会出现 `Remote component challenge solver script was skipped` → `n challenge solving failed` → `Requested format is not available`，表现是字幕和音频格式全部消失、只剩 storyboard 图片。绿色版已内置 `yt-dlp-ejs==0.9.0` 及离线 wheel（`runtime/optional/`），并在命令行启用 `--remote-components ejs:github`（在线自动更新、离线自动回退内置），同时隔离外部 `NODE_OPTIONS` 对 node 权限沙箱的干扰。
 - `sherpa-onnx` + `onnxruntime` + `av`：无字幕视频的语音识别用（SenseVoice 引擎，PyAV 自带解码，免装 ffmpeg）。
   - 首次遇到无字幕视频时，工具还会自动下载 SenseVoice int8 模型（约 237MB）和 Silero VAD（约 2MB）到包内「模型缓存」。
 - YouTube 需要开代理，脚本会自动探测本机常见端口，不用手动配。
