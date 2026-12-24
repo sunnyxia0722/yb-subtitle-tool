@@ -134,9 +134,30 @@ def watch_dialog(path, timeout=90, on_status=None):
         on_status("若出现了文件夹选择框：直接按 Ctrl+V 回车即可（路径已复制好）。")
 
 
+# 各 Chromium 系浏览器的扩展管理页 scheme 与进程名
+EXT_PAGES = {
+    "chrome": "chrome://extensions",
+    "edge": "edge://extensions",
+    "qqbrowser": "chrome://extensions",
+    "360chrome": "chrome://extensions",
+    "brave": "brave://extensions",
+    "opera": "opera://extensions",
+    "vivaldi": "vivaldi://extensions",
+}
+PROC_NAMES = {
+    "chrome": "chrome",
+    "edge": "msedge",
+    "qqbrowser": "QQBrowser",
+    "360chrome": "360chrome",
+    "brave": "brave",
+    "opera": "opera",
+    "vivaldi": "vivaldi",
+}
+
+
 def open_ext_page(browser_key, exe):
     """用浏览器进程直接打开扩展管理页，绕开 Windows 不识别 chrome:// 的问题。"""
-    url = "edge://extensions" if browser_key == "edge" else "chrome://extensions"
+    url = EXT_PAGES.get(browser_key, "chrome://extensions")
     subprocess.Popen([exe, url], cwd=os.path.dirname(exe))
 
 
@@ -231,7 +252,7 @@ def auto_click_ext_page(browser_key, timeout=25):
     返回 (ok, msg)。识别不到控件时不盲点，交给手动 + 剪贴板兜底。
     """
     import base64
-    procname = "msedge" if browser_key == "edge" else "chrome"
+    procname = PROC_NAMES.get(browser_key, "chrome")
     script = PS_AUTO_SCRIPT.replace("__PROCNAME__", procname).replace("__TIMEOUT__", str(timeout))
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:

@@ -254,6 +254,16 @@ class App:
         self.guide_win = None         # 当前打开的 Cookie 引导窗
         self.available_browsers = cdp.detect_browsers()  # 本机支持一键登录的主流浏览器
         self.window_browsers = cdp.detect_window_browsers()  # 验证窗口可选的全部浏览器
+        # 方式 A 扩展可选浏览器：Chromium 系全支持，已登录 YouTube 的排最前并默认选中
+        ext_items = [x for x in self.window_browsers if x[3] == "cdp"]
+        ext_items.sort(key=lambda x: (0 if x[4] else 1, x[0]))
+        self.ext_browser_map = {}
+        ext_choices = []
+        for name, key, exe, mode, hint in ext_items:
+            disp = name + (" · 已登录 YouTube（推荐）" if hint else "")
+            ext_choices.append(disp)
+            self.ext_browser_map[disp] = key
+        self.ext_browser_var = tk.StringVar(value=ext_choices[0] if ext_choices else "")
         self.default_browser = detect_default_browser()  # 系统默认浏览器（用于话术）
         self.browser_choice_var = tk.StringVar(value=load_config().get("browser_choice", "default"))
         self.browser_step_lock = threading.Lock()  # 方案 4 共用登录 profile，串行打开
@@ -1132,13 +1142,15 @@ class App:
         c0g = tk.Frame(card0, padx=18, pady=14)
         c0g.pack(fill="x")
         label(c0g, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
-        label(c0g, "在已登录 YouTube 的 Chrome / Edge 加载一次包内「扩展」，登录态自动同步给本软件，"
+        label(c0g, "选你已登录 YouTube 的浏览器加载一次包内「扩展」，登录态自动同步给本软件，"
                    "不用另输账号密码、不用手动导 Cookie。",
               9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 8))
-        for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
-            if cdp.find_browser(bkey):
-                btn(c0g, "一键安装扩展（%s）" % bname,
-                    lambda k=bkey: self.on_one_click_ext(k), primary=False).pack(side="left")
+        if self.ext_browser_map:
+            om0 = tk.OptionMenu(c0g, self.ext_browser_var, *self.ext_browser_map.keys())
+            om0.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
+                          highlightthickness=1, highlightbackground=C["border"])
+            om0.pack(side="left")
+            btn(c0g, "一键安装扩展", self.on_one_click_ext, primary=False).pack(side="left", padx=(8, 0))
         btn(c0g, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
 
         card1 = Card(outer)
@@ -1632,26 +1644,31 @@ class App:
         bc = tk.Frame(bcard, padx=18, pady=14)
         bc.pack(fill="x")
         label(bc, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
-        label(bc, "在你已经登录 YouTube 的那个 Chrome / Edge 里加载一次包内「扩展」文件夹，"
-                  "扩展每 3 分钟把当前登录态自动送给本软件。不用另输账号密码、不用手动导出 cookies.txt；"
-                  "只装在你选的这一个浏览器里，不写系统、不装第二个浏览器，随时可在扩展页移除，只走本机 127.0.0.1，不上传外网。",
+        label(bc, "在下方选择你平时已登录 YouTube 的浏览器（自动检测本机已装浏览器并标注登录状态），"
+                  "加载一次包内「扩展」文件夹，扩展每 3 分钟把当前登录态自动送给本软件。不用另输账号密码、"
+                  "不用手动导出 cookies.txt；只装在你选的这一个浏览器里，不写系统、不装第二个浏览器，随时可在扩展页移除，"
+                  "只走本机 127.0.0.1，不上传外网。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
-        for bkey, bname in (("chrome", "Chrome"), ("edge", "Edge")):
-            if cdp.find_browser(bkey):
-                btn(br, "一键安装扩展（%s）" % bname,
-                    lambda k=bkey: self.on_one_click_ext(k), primary=False).pack(side="left")
+        if self.ext_browser_map:
+            om = tk.OptionMenu(br, self.ext_browser_var, *self.ext_browser_map.keys())
+            om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
+                         highlightthickness=1, highlightbackground=C["border"])
+            om.pack(side="left")
+            btn(br, "一键安装扩展", self.on_one_click_ext, primary=False).pack(side="left", padx=(8, 0))
+        else:
+            label(br, "未检测到支持扩展的 Chromium 系浏览器，请改选方式 B", 9, color=C["bad"]).pack(side="left")
         btn(br, "打开扩展文件夹", self.on_open_extension_dir, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "复制配对码", self.on_copy_pair_code, primary=False).pack(side="left", padx=(8, 0))
         btn(br, "卸载扩展", self.on_uninstall_ext, primary=False).pack(side="left", padx=(8, 0))
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
-            "1. 点「一键安装扩展（Chrome / Edge）」：自动打开扩展页、尝试自动点「开发者模式」和「加载已解压的扩展程序」、自动填好路径",
-            "2. 若浏览器界面没被自动点中：手动点扩展页右上角「开发者模式」→ 左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
-            "3. 扩展图标出现 ✓ 即同步成功（只需这一次；软件或浏览器重启都不用重配，也不用重新登录）",
-            "4. 不想用了点「卸载扩展」：立即停用同步并打开扩展页，在扩展卡片上点一次「移除」即彻底删掉",
+            "1. 在下拉框选你已登录 YouTube 的浏览器（已自动标注推荐），点「一键安装扩展」",
+            "2. 自动打开该浏览器扩展页、尝试自动点「开发者模式」和「加载已解压的扩展程序」、自动填好路径",
+            "3. 若界面没被自动点中：手动点右上角「开发者模式」→ 左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
+            "4. 扩展图标出现 ✓ 即同步成功；不想用了点「卸载扩展」→ 扩展页点一次「移除」",
         ):
             label(bc, step, 9, color=C["muted"]).pack(anchor="w", pady=(3, 0))
         self._refresh_bridge_card()
@@ -1793,12 +1810,12 @@ class App:
         会报「无法打开此 'chrome' 链接，你的设备需要一个新应用才能打开此链接」。
         必须把内部 URL 直接传给浏览器进程，且 Chrome/Edge 的 scheme 各自不同。
         """
-        keys = [browser_key] if browser_key else ["chrome", "edge"]
+        keys = [browser_key] if browser_key else [k for _, k, _, mode, _ in self.window_browsers if mode == "cdp"]
         for key in keys:
             exe = cdp.find_browser(key)
             if not exe:
                 continue
-            url = "edge://extensions" if key == "edge" else "chrome://extensions"
+            url = ext_helper.EXT_PAGES.get(key, "chrome://extensions")
             try:
                 subprocess.Popen([exe, url], cwd=os.path.dirname(exe))
                 return
@@ -1817,8 +1834,15 @@ class App:
             self.bridge_state_label.configure(text="● " + msg, fg=C["primary"])
         self.push_log("\n[扩展安装] " + msg + "\n")
 
-    def on_one_click_ext(self, browser_key):
-        """一键安装扩展：开扩展页 + 定位文件夹 + 复制路径 + 自动填「选择文件夹」对话框。"""
+    def on_one_click_ext(self, browser_key=None):
+        """一键安装扩展：按所选浏览器自动开扩展页、点开发者模式与加载已解压、自动填路径。"""
+        if not browser_key:
+            browser_key = self.ext_browser_map.get(self.ext_browser_var.get())
+        if not browser_key:
+            messagebox.showwarning("没找到可用浏览器",
+                                   "本机没检测到支持扩展的 Chromium 系浏览器，请改选方式 B 登录一次。",
+                                   parent=self.root)
+            return
         exe = cdp.find_browser(browser_key)
         if not exe:
             messagebox.showwarning("没找到浏览器", "没检测到 %s，请先在已登录 YouTube 的浏览器手动打开扩展页。" % browser_key)
@@ -1852,8 +1876,12 @@ class App:
             parent=self.root,
         ):
             return
-        bname = (bridge.status().get("browser") or "").lower()
-        key = "edge" if "edge" in bname else ("chrome" if "chrome" in bname else None)
+        bname = (bridge.status().get("browser") or "").strip().lower().replace(" ", "")
+        key = {
+            "chrome": "chrome", "edge": "edge", "qq浏览器": "qqbrowser",
+            "360浏览器": "360chrome", "360极速浏览器": "360chrome",
+            "brave": "brave", "opera": "opera", "vivaldi": "vivaldi",
+        }.get(bname)
         bridge.uninstall()
         self.on_open_extensions_page(key)
         self.push_log("[扩展] 已清除本机配对码并停用同步；请在浏览器扩展页点「移除」彻底卸载。\n")
