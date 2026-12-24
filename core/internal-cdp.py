@@ -19,6 +19,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -57,6 +58,19 @@ def find_browser(key):
         if p and os.path.isfile(p):
             return p
     return None
+
+
+SUPPORTED_BROWSERS = (("Chrome", "chrome"), ("Edge", "edge"))
+
+
+def detect_browsers():
+    """探测本机已安装的支持一键登录的主流浏览器，返回 [(显示名, key, exe), ...]。"""
+    out = []
+    for name, key in SUPPORTED_BROWSERS:
+        exe = find_browser(key)
+        if exe:
+            out.append((name, key, exe))
+    return out
 
 
 def pick_port():
@@ -420,3 +434,48 @@ def export_once(browser_key, profile_dir, progress=None, cancel=None, timeout=60
         return False, "一键读取失败：%s" % str(e)[:140]
     finally:
         close_browser(proc)
+
+
+# 真实请求验证 Cookie：借鉴 suravidl 的 "Test cookies"，本地时间戳不能证明服务端仍认
+TEST_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+BAD_COOKIE_MARKS = ("cookies are no longer valid", "login_required", "sign in to confirm",
+                    "please sign in", "cookie has expired", "invalid cookie",
+                    "requested format is not available")
+
+
+def test_cookie_live(cookie_path, timeout=25):
+    """用一条公开视频真实请求验证 Cookie 是否仍被 YouTube 接受。
+
+    返回 (等级, 中文说明)，等级：ok / bad / net。
+    """
+    if not cookie_path or not os.path.isfile(cookie_path):
+        return "bad", "没有可测试的 YouTube Cookie 文件。"
+    proxy = resolve_proxy()
+    ok_net, why = check_reachable(proxy, timeout=5)
+    if not ok_net:
+        return "net", "网络不可达（%s），无法验证 Cookie，请检查代理。" % why
+    cmd = [sys.executable, "-m", "yt_dlp", "--cookies", cookie_path,
+           "--skip-download", "--no-playlist", "--no-warnings",
+           "--print", "%(title)s", TEST_VIDEO]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    env = dict(os.environ)
+    env["YB_SCRIBE_NO_OPEN"] = "1"
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, env=env)
+        out = r.stdout.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        return "net", "验证超时，请检查代理后重试。"
+    except Exception as e:
+        return "net", "验证出错：%s" % str(e)[:100]
+    low = out.lower()
+    for mark in BAD_COOKIE_MARKS:
+        if mark in low:
+            return "bad", "YouTube 已不接受这份 Cookie（%s），请点「更换 Cookie」重新登录。" % mark
+    if r.returncode == 0:
+        title = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+        if title:
+            return "ok", "测试通过：Cookie 有效（已正常访问 YouTube：%s）" % title[:40]
+    last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "")
+    return "bad", "Cookie 可能已失效：%s" % (last[:120] if last else "无响应")

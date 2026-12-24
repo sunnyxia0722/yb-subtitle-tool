@@ -204,6 +204,9 @@ class App:
         self.running = False          # 当前有子进程在跑
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
+        self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
+        self.guide_win = None         # 当前打开的 Cookie 引导窗
+        self.available_browsers = cdp.detect_browsers()  # 本机支持一键登录的主流浏览器
         self.cdp_running = False      # CDP 一键读取等待登录中
         self.cdp_cancel = threading.Event()
         self.mode = "idle"
@@ -331,7 +334,8 @@ class App:
         aux_actions = tk.Frame(self.action_row, bg=C["card"])
         aux_actions.pack(side="right")
         self.btn_start = btn(main_actions, "开始队列", self.on_start)
-        self.btn_cookie_goto = btn(main_actions, "去 Cookie 设置",
+        self.btn_guide = btn(main_actions, "打开 Cookie 引导", self._show_cookie_guide)
+        self.btn_cookie_goto = btn(main_actions, "Cookie 设置",
                                    lambda: self.show_page("Cookie"), primary=False)
         self.btn_stop = btn(main_actions, "停止", self.on_stop, primary=False)
         self.btn_stop.configure(fg=C["bad"], highlightbackground=C["bad"])
@@ -552,11 +556,20 @@ class App:
                 primary=False, small=True).pack(side="left", padx=1)
             btn(ops, "音频", lambda tid=t["id"]: self.retry_task(tid, "asr"),
                 primary=False, small=True).pack(side="left", padx=1)
+            if t["plat"] == "youtube" and self._is_cookie_error(detail):
+                btn(ops, "更换 Cookie", lambda: self.show_page("Cookie"),
+                    primary=False, small=True).pack(side="left", padx=1)
             btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
                 primary=False, small=True).pack(side="left", padx=1)
         elif st == "canceled":
             btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
                 primary=False, small=True).pack(side="left", padx=1)
+
+    @staticmethod
+    def _is_cookie_error(text):
+        low = (text or "").lower()
+        return any(k in low for k in ("cookie", "登录", "login_required", "sign in",
+                                      "验证你是人", "机器人", "403"))
 
     def move_task(self, tid, direction):
         """只在 waiting 子序列内调整顺序；进行中的任务固定在队首，不可被挪动、也不可被插队。"""
@@ -639,16 +652,21 @@ class App:
             self._finish_queue()
             return
         need_yt = any(t["plat"] == "youtube" for t in self.tasks if t["status"] in ("waiting", "running"))
-        ok, _, _ = auto.cookie_info("youtube")
-        if need_yt and not ok:
+        level, detail = auto.cookie_expiry_info("youtube")
+        if need_yt and level in ("none", "expired"):
             self.cookie_gate = True
             self.queue_running = False
             self._refresh_queue_view()
+            word = "还没配置" if level == "none" else "已过期（%s）" % detail
             self.set_mode("no_cookie",
-                          "队列含 YouTube 链接但还没配 Cookie：先到「Cookie 设置」导入，回来点「已配好 Cookie，继续队列」")
-            self.push_log("\n[等待 Cookie] 为避免整队白撞，请先在「Cookie 设置」页导入 YouTube Cookie，回来点「已配好 Cookie，继续队列」。\n")
+                          "队列含 YouTube 链接，Cookie %s：按引导配好后会自动继续队列" % word)
+            self.push_log("\n[等待 Cookie] YouTube Cookie %s，已弹出配置引导；配好会自动继续队列。\n" % word)
+            if not self.guide_shown:
+                self.guide_shown = True
+                self.root.after(120, self._show_cookie_guide)
             return
 
+        self.guide_shown = False
         self.cookie_gate = False
         task = waiting[0]
         task["status"] = "running"
@@ -734,6 +752,104 @@ class App:
         self._refresh_queue_view()
         self._sync_mode_from_state()
 
+    # ---------- 按需触发的 Cookie 引导窗 ----------
+    def _close_cookie_guide(self):
+        if self.guide_win is not None:
+            try:
+                self.guide_win.destroy()
+            except Exception:
+                pass
+            self.guide_win = None
+
+    def _show_cookie_guide(self):
+        """队列遇到 YouTube 且无有效 Cookie 时自动弹出：按本机浏览器给最短路径。"""
+        if self.guide_win is not None:
+            try:
+                self.guide_win.lift()
+            except Exception:
+                pass
+            return
+        level, detail = auto.cookie_expiry_info("youtube")
+        if level not in ("none", "expired"):
+            return
+        win = tk.Toplevel(self.root)
+        self.guide_win = win
+        win.title("YouTube Cookie 配置引导")
+        win.geometry("680x580")
+        win.minsize(600, 520)
+        win.configure(bg=C["bg"])
+        win.transient(self.root)
+        win.protocol("WM_DELETE_WINDOW", self._close_cookie_guide)
+
+        outer = tk.Frame(win, bg=C["bg"], padx=20, pady=18)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="YouTube 需要一次登录态 Cookie", font=(FONT, 15, "bold"),
+                 bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(outer, text="队列里有 YouTube 链接，先配一次 Cookie 即可；B站视频不需要 Cookie。"
+                             "配好后会自动继续队列，不用再点开始。",
+                 font=(FONT, 9), bg=C["bg"], fg=C["muted"], wraplength=620,
+                 justify="left").pack(anchor="w", pady=(6, 12))
+
+        status = tk.Label(outer, text=("● 当前 Cookie 已过期（%s）" % detail) if level == "expired"
+                          else "● 当前未配置 YouTube Cookie",
+                          font=(FONT, 10, "bold"), bg=C["bad_bg"], fg=C["bad"], padx=12, pady=6)
+        status.pack(anchor="w", pady=(0, 12))
+
+        card1 = Card(outer)
+        card1.pack_card(fill="x", pady=(0, 12))
+        c1 = tk.Frame(card1, padx=18, pady=14)
+        c1.pack(fill="x")
+        has_browser = bool(self.available_browsers)
+        label(c1, "方式一 · 一键登录并自动保存（免插件，推荐）" if has_browser
+              else "方式一 · 一键登录（当前电脑不可用）", 11, True).pack(anchor="w")
+        if has_browser:
+            names = " / ".join(b[0] for b in self.available_browsers)
+            label(c1, "仅支持主流浏览器 %s：打开独立登录窗口（不碰你日常浏览器、不装插件），"
+                      "登录一次 YouTube 后自动保存 Cookie 并继续队列。" % names,
+                  9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 10))
+            r1 = tk.Frame(c1, bg=C["card"])
+            r1.pack(fill="x")
+            if self.cdp_browser_var.get() not in [b[0] for b in self.available_browsers]:
+                self.cdp_browser_var.set(self.available_browsers[0][0])
+            om = tk.OptionMenu(r1, self.cdp_browser_var, *[b[0] for b in self.available_browsers])
+            om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
+                         highlightthickness=1, highlightbackground=C["border"])
+            om.pack(side="left")
+            btn(r1, "一键登录并自动保存 Cookie", self._guide_cdp_login).pack(side="left", padx=(8, 0))
+        else:
+            label(c1, "未检测到 Chrome / Edge，一键登录不可用。不需要安装浏览器，直接用下方方式二即可（任意浏览器都行）。",
+                  9, color=C["muted"], wraplength=600).pack(anchor="w", pady=(4, 0))
+
+        card2 = Card(outer)
+        card2.pack_card(fill="x", pady=(0, 12))
+        c2 = tk.Frame(card2, padx=18, pady=14)
+        c2.pack(fill="x")
+        label(c2, "方式二 · 浏览器扩展导出 cookies.txt（备用）", 11, True).pack(anchor="w")
+        for step in (
+            "1. 浏览器装扩展「Get cookies.txt LOCALLY」，并登录 YouTube",
+            "2. 打开 youtube.com/robots.txt，点扩展选 Netscape 格式导出",
+            "3. 回到这里点「从下载文件夹读取」，或选文件 / 粘贴导入",
+        ):
+            label(c2, step, 9, color=C["muted"]).pack(anchor="w", pady=(4, 0))
+        r2 = tk.Frame(c2, bg=C["card"])
+        r2.pack(fill="x", pady=(10, 0))
+        btn(r2, "从下载文件夹读取", self.on_pick_download_cookie, primary=False).pack(side="left")
+        btn(r2, "选择 cookies.txt 文件", self.on_pick_cookie_file, primary=False).pack(side="left", padx=(8, 0))
+        btn(r2, "打开扩展商店", lambda: webbrowser.open(COOKIE_EXT_URL), primary=False).pack(side="left", padx=(8, 0))
+        btn(r2, "打开 robots.txt",
+            lambda: webbrowser.open("https://www.youtube.com/robots.txt"), primary=False).pack(side="left", padx=(8, 0))
+
+        foot = tk.Frame(outer, bg=C["bg"])
+        foot.pack(fill="x")
+        btn(foot, "取消（稍后配置）", self._close_cookie_guide, primary=False).pack(side="right")
+        btn(foot, "打开完整 Cookie 设置页",
+            lambda: (self._close_cookie_guide(), self.show_page("Cookie")), primary=False).pack(side="right", padx=(8, 0))
+
+    def _guide_cdp_login(self):
+        self._close_cookie_guide()
+        self.show_page("Cookie")
+        self._start_cdp_login()
+
     def on_start(self):
         """点「开始队列」：输入区还有未加入的链接时自动入队，然后启动调度。"""
         if self.running or self.queue_running:
@@ -761,6 +877,7 @@ class App:
                 auto.stop()
         if self.cdp_running:
             self.cdp_cancel.set()
+        self._close_cookie_guide()
         self.root.destroy()
 
     # ---------- 结果栏 ----------
@@ -845,11 +962,12 @@ class App:
     # ---------- 状态徽章 ----------
     def set_mode(self, mode, guide=""):
         self.mode = mode
-        for b in (self.btn_start, self.btn_cookie_goto, self.btn_stop):
+        for b in (self.btn_start, self.btn_guide, self.btn_cookie_goto, self.btn_stop):
             b.pack_forget()
         if self.cookie_gate:
+            self.btn_guide.pack(side="left")
             self.btn_start.configure(text="已配好 Cookie，继续队列")
-            self.btn_start.pack(side="left")
+            self.btn_start.pack(side="left", padx=(8, 0))
             self.btn_cookie_goto.pack(side="left", padx=(8, 0))
         elif self.running or self.queue_running:
             self.btn_stop.pack(side="left")
@@ -860,18 +978,34 @@ class App:
         self.guide_label.configure(text=guide)
         self._paint_badge()
 
+    @staticmethod
+    def _cookie_badge_style():
+        """红（未配置/已过期）/ 黄（即将过期）/ 绿（正常）。"""
+        level, _detail = auto.cookie_expiry_info("youtube")
+        if level in ("none", "expired"):
+            text = "● YouTube Cookie 未配置" if level == "none" else "● YouTube Cookie 已过期"
+            return "bad", text, C["bad_bg"], C["bad"]
+        if level == "soon":
+            return "soon", "● YouTube Cookie 即将过期", C["warn_bg"], C["warn"]
+        return "ok", "● YouTube Cookie 已配置", C["ok_bg"], C["ok"]
+
     def _paint_badge(self):
-        ok, _, _ = auto.cookie_info("youtube")
-        self.cookie_badge.configure(
-            text="● YouTube Cookie 已配置" if ok else "● YouTube Cookie 未配置",
-            bg=C["ok_bg"] if ok else C["bad_bg"], fg=C["ok"] if ok else C["bad"])
+        _level, text, bg, fg = self._cookie_badge_style()
+        self.cookie_badge.configure(text=text, bg=bg, fg=fg)
 
     def _sync_mode_from_state(self):
         if self.running or self.queue_running:
             return
         ok, name, mtime = auto.cookie_info("youtube")
-        guide = ("%s（%s）· 可批量加入 YouTube / B站链接" % (name, mtime)) if ok \
-            else "未配置 YouTube Cookie：队列含 YouTube 链接时会先引导导入"
+        level, detail = auto.cookie_expiry_info("youtube")
+        if not ok:
+            guide = "未配置 YouTube Cookie：队列含 YouTube 链接时会自动弹出配置引导"
+        elif level == "expired":
+            guide = "%s（%s，%s）· 点「Cookie 设置」更换" % (name, detail, mtime)
+        elif level == "soon":
+            guide = "%s（%s）· 建议点「Cookie 设置」测试或更换" % (name, detail)
+        else:
+            guide = "%s（%s）· 可批量加入 YouTube / B站链接" % (name, mtime)
         self.set_mode("has_cookie" if ok else "no_cookie", guide)
 
     def push_log(self, s):
@@ -914,6 +1048,12 @@ class App:
                         self._set_cookie_status(self.cdp_status, ok, msg)
                         if ok:
                             self._after_cookie_installed("CDP 一键读取")
+                elif item[0] == "cookie_test":
+                    level, msg = item[1], item[2]
+                    ok = (level == "ok")
+                    self.cookie_test_status.configure(
+                        text="● " + msg, fg=C["ok"] if ok else C["bad"])
+                    self._sync_cdp_buttons()
         except queue.Empty:
             pass
         self.root.after(80, self._poll)
@@ -942,25 +1082,39 @@ class App:
         self.cookie_page_badge = tk.Label(c0, font=(FONT, 11, "bold"), bg=C["card"], padx=12, pady=6)
         self.cookie_page_badge.pack(anchor="w")
         self.cookie_page_info = label(c0, "", 10, color=C["muted"])
-        self.cookie_page_info.pack(anchor="w", pady=(10, 0))
+        self.cookie_page_info.pack(anchor="w", pady=(10, 8))
+        self.btn_test_cookie = btn(c0, "测试 Cookie（验证是否仍有效）", self.on_test_cookie, primary=False)
+        self.btn_test_cookie.pack(anchor="w")
+        self.cookie_test_status = label(c0, "", 9, color=C["muted"], wraplength=820)
+        self.cookie_test_status.pack(anchor="w", pady=(8, 0))
 
         card1 = Card(inner)
         card1.pack_card(fill="x", pady=(0, 12))
         c1 = tk.Frame(card1, padx=18, pady=14)
         c1.pack(fill="x")
-        label(c1, "方式一 · 一键读取 Cookie（无需插件，推荐）", 11, True).pack(anchor="w")
-        label(c1, "点按钮会打开一个独立的 Chrome / Edge 登录窗口（不碰你日常浏览器、不装插件、不用改加密设置）。"
-                  "在里面登录一次 YouTube，登录成功会自动保存 Cookie 并关闭窗口，一次配好长期可用。"
-                  "已有有效 Cookie 时本按钮自动置灰，只有 Cookie 失效或换账号才需点「更换 Cookie」。"
-                  "登录窗口会自动沿用「设置」页配置的代理，或自动探测系统代理。",
-              9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 10))
+        has_browser = bool(self.available_browsers)
+        label(c1, "方式一 · 一键登录并自动保存（免插件，推荐）" if has_browser
+              else "方式一 · 一键登录（未检测到适配浏览器）", 11, True).pack(anchor="w")
+        if has_browser:
+            names = " / ".join(b[0] for b in self.available_browsers)
+            desc = ("仅支持主流浏览器 %s：打开独立登录窗口（不碰你日常浏览器、不装插件、不改加密设置），"
+                    "登录一次 YouTube 后自动保存并关闭窗口。已有有效 Cookie 时按钮自动置灰，"
+                    "失效或换账号才需点「更换 Cookie」。登录窗口会自动沿用代理设置。" % names)
+        else:
+            desc = ("未检测到 Chrome / Edge，本方式不可用。不需要安装浏览器，请直接用下方方式二："
+                    "装扩展导出 cookies.txt 后导入即可（任意主流浏览器都行）。")
+        label(c1, desc, 9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 10))
         r1 = tk.Frame(c1, bg=C["card"])
         r1.pack(fill="x")
-        self.cdp_browser_var = tk.StringVar(value="Chrome")
-        om = tk.OptionMenu(r1, self.cdp_browser_var, "Chrome", "Edge")
-        om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
-                     highlightthickness=1, highlightbackground=C["border"])
-        om.pack(side="left")
+        self.cdp_browser_var = tk.StringVar(value=self.available_browsers[0][0] if has_browser else "Chrome")
+        if has_browser:
+            om = tk.OptionMenu(r1, self.cdp_browser_var, *[b[0] for b in self.available_browsers])
+            om.configure(font=(FONT, 9), bg="#FFFFFF", fg=C["text"], relief="flat",
+                         highlightthickness=1, highlightbackground=C["border"])
+            om.pack(side="left")
+        else:
+            tk.Label(r1, text="未检测到 Chrome / Edge", font=(FONT, 9), bg=C["card"],
+                     fg=C["muted"]).pack(side="left")
         self.btn_cdp_login = btn(r1, "一键登录并自动保存 Cookie", self.on_cdp_login)
         self.btn_cdp_login.configure(disabledforeground="#94A3B8")
         self.btn_cdp_login.pack(side="left", padx=(8, 0))
@@ -1026,38 +1180,85 @@ class App:
 
     def refresh_cookie_page(self):
         ok, name, mtime = auto.cookie_info("youtube")
-        self.cookie_page_badge.configure(
-            text="● YouTube Cookie 已配置" if ok else "● YouTube Cookie 未配置",
-            bg=C["ok_bg"] if ok else C["bad_bg"], fg=C["ok"] if ok else C["bad"])
-        self.cookie_page_info.configure(
-            text=("当前使用：%s（修改于 %s）· 导入新 Cookie 会自动替换旧文件" % (name, mtime)) if ok
-            else "尚未找到有效 Cookie。用上方任一方式导入即可，不用手动改文件。")
+        level, detail = auto.cookie_expiry_info("youtube")
+        _lvl, badge_text, bg, fg = self._cookie_badge_style()
+        self.cookie_page_badge.configure(text=badge_text, bg=bg, fg=fg)
+        if not ok:
+            self.cookie_page_info.configure(text="尚未找到有效 Cookie。用下方任一方式配置即可，不用手动改文件。")
+        elif level == "expired":
+            self.cookie_page_info.configure(
+                text="当前文件：%s（%s，%s）· 已过期，请点下方「更换 Cookie」或导入新文件。" % (name, detail, mtime))
+        elif level == "soon":
+            self.cookie_page_info.configure(
+                text="当前文件：%s（%s）· 导入新 Cookie 会自动替换旧文件。" % (name, detail))
+        else:
+            self.cookie_page_info.configure(
+                text="当前文件：%s（%s）· %s · 导入新 Cookie 会自动替换旧文件。" % (name, mtime, detail))
         self._sync_cdp_buttons()
         if not self.cdp_running:
-            if ok:
+            if level in ("ok", "unknown"):
                 self._set_cookie_status(
                     self.cdp_status, True,
-                    "已配置好 YouTube Cookie，无需重复读取；只有 Cookie 失效或需要换账号时，"
-                    "才点「更换 Cookie（重新登录）」。")
+                    "已配置好 YouTube Cookie，无需重复读取；"
+                    + ("当前没有 Chrome / Edge，如需更换请用方式二导入新文件。"
+                       if not self.available_browsers else
+                       "只有 Cookie 失效或需要换账号时，才点「更换 Cookie（重新登录）」。"))
+            elif level == "expired":
+                self._set_cookie_status(
+                    self.cdp_status, False,
+                    "Cookie 已过期，请用方式一「一键登录」重新获取，或走方式二导入新文件。"
+                    if self.available_browsers else
+                    "Cookie 已过期，请用下方方式二导入新 cookies.txt。")
             else:
                 self._set_cookie_status(
                     self.cdp_status, True,
                     "提示：登录成功后会自动保存 Cookie 并关闭登录窗口，无需手动操作。"
                     "若登录页打不开，请先在「设置」页配置代理。")
 
+    @staticmethod
+    def _set_btn_state(button, enabled, primary=True, danger=False):
+        """同时切换 state 和配色，禁用时视觉上明确变灰。"""
+        on_fg = C["bad"] if danger else ("#FFFFFF" if primary else C["text"])
+        on_border = C["bad"] if danger else (C["primary"] if primary else C["border"])
+        button.configure(
+            state="normal" if enabled else "disabled",
+            bg=(C["primary"] if primary else "#FFFFFF") if enabled else "#E2E8F0",
+            fg=on_fg if enabled else "#94A3B8",
+            highlightbackground=on_border if enabled else C["border"])
+
     def _sync_cdp_buttons(self):
-        """已配置时灰掉「一键登录」，避免重复点开登录窗口；保留「更换 Cookie」入口。"""
+        """按本机浏览器与 Cookie 健康度切换按钮：无适配浏览器时灰掉一键登录，引导走方式二。"""
         if not hasattr(self, "btn_cdp_login"):
             return
-        ok, _, _ = auto.cookie_info("youtube")
+        has_browser = bool(self.available_browsers)
+        level, _detail = auto.cookie_expiry_info("youtube")
+        healthy = level in ("ok", "unknown")
         if self.cdp_running:
-            self.btn_cdp_login.configure(state="disabled")
-            self.btn_cdp_relogin.configure(state="disabled")
-            self.btn_cdp_cancel.configure(state="normal")
+            self._set_btn_state(self.btn_cdp_login, False, True)
+            self._set_btn_state(self.btn_cdp_relogin, False, False)
+            self._set_btn_state(self.btn_cdp_cancel, True, False, danger=True)
         else:
-            self.btn_cdp_login.configure(state="disabled" if ok else "normal")
-            self.btn_cdp_relogin.configure(state="normal" if ok else "disabled")
-            self.btn_cdp_cancel.configure(state="disabled")
+            # 未过期时灰掉主按钮防重复点，保留「更换 Cookie」；已过期/未配置时主按钮可直接重登
+            self._set_btn_state(self.btn_cdp_login, has_browser and not healthy, True)
+            self._set_btn_state(self.btn_cdp_relogin, has_browser and healthy, False)
+            self._set_btn_state(self.btn_cdp_cancel, False, False)
+        if hasattr(self, "btn_test_cookie"):
+            self._set_btn_state(self.btn_test_cookie, healthy and not self.cdp_running, False)
+
+    def on_test_cookie(self):
+        """真实请求验证 Cookie（本地时间戳不代表服务端仍认）。"""
+        p = auto.cookie_file("youtube")
+        if not p:
+            self._set_cookie_status(self.cookie_test_status, False, "还没有可测试的 YouTube Cookie。")
+            return
+        self._set_btn_state(self.btn_test_cookie, False, False)
+        self.cookie_test_status.configure(text="● 正在访问 YouTube 验证 Cookie...", fg=C["muted"])
+
+        def worker():
+            level, msg = cdp.test_cookie_live(p)
+            self.q.put(("cookie_test", level, msg))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _set_cookie_status(self, lbl, ok, msg):
         lbl.configure(text="● " + msg, fg=C["ok"] if ok else C["bad"])
@@ -1066,10 +1267,14 @@ class App:
         self.refresh_cookie_page()
         was_gate = self.cookie_gate
         self.cookie_gate = False
+        self.guide_shown = False
+        self._close_cookie_guide()
+        self.cookie_test_status.configure(text="")
         self._sync_mode_from_state()
         if was_gate:
             self.show_page("抓字幕")
-            self.push_log("\n[Cookie] 已导入 YouTube Cookie，点「已配好 Cookie，继续队列」即可开跑。\n")
+            self.push_log("\n[Cookie] 已导入 YouTube Cookie（%s），自动继续队列。\n" % source)
+            self._schedule_queue()
         else:
             self.push_log("\n[Cookie] 已通过界面导入 YouTube Cookie（%s），现在可以点「开始队列」。\n" % source)
 
@@ -1093,8 +1298,13 @@ class App:
 
     def on_cdp_login(self):
         """方式一：独立 profile 浏览器 + CDP 自动读取登录态，无需插件、无需解密。"""
-        ok, _, _ = auto.cookie_info("youtube")
-        if ok and not self.cdp_running:
+        if not self.available_browsers:
+            self._set_cookie_status(
+                self.cdp_status, False,
+                "未检测到 Chrome / Edge，一键登录不可用；请用方式二导入 cookies.txt。")
+            return
+        level, _detail = auto.cookie_expiry_info("youtube")
+        if level in ("ok", "unknown") and not self.cdp_running:
             self._set_cookie_status(
                 self.cdp_status, True,
                 "已经配置好 YouTube Cookie，无需重复读取；要更换请点「更换 Cookie（重新登录）」。")

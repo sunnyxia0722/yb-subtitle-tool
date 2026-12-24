@@ -292,6 +292,55 @@ def cookie_info(platform):
     return True, os.path.basename(p), t
 
 
+# 判断本地过期时间只看长期登录凭证，排除 *_TS / *_CC 这类短期轮换令牌（误报多）
+PERSISTENT_KEYS = ("__Secure-3PSID", "__Secure-1PSID", "SAPISID",
+                   "__Secure-3PAPISID", "__Secure-1PAPISID",
+                   "HSID", "SSID", "SID", "APISID", "LOGIN_INFO",
+                   "SESSDATA", "DedeUserID", "bili_jct")
+
+
+def cookie_expiry_info(platform="youtube"):
+    """按 Netscape 文件里的过期时间戳做本地分级，返回 (等级, 说明)。
+
+    等级：none / expired / soon（24 小时内到期）/ ok / unknown（会话 Cookie 或无时间戳）。
+    注意：本地时间戳只能反映文件里写的过期时间，服务端仍可能提前轮换 Cookie，
+    所以「ok」不等于一定有效，需要时用 test_cookie_live 做真实请求验证。
+    """
+    p = cookie_file(platform)
+    if not p:
+        return "none", "未配置"
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+    except Exception:
+        return "unknown", "无法读取 Cookie 文件"
+    exps = []
+    for ln in lines:
+        if ln.lstrip().startswith("#"):
+            continue
+        cols = ln.rstrip("\r\n").split("\t")
+        if len(cols) < 7:
+            continue
+        if cols[5] not in PERSISTENT_KEYS:
+            continue
+        try:
+            e = float(cols[4])
+        except ValueError:
+            continue
+        if e > 0:
+            exps.append(e)
+    if not exps:
+        return "unknown", "未标注过期时间（会话 Cookie），请用「测试 Cookie」确认"
+    soonest = min(exps)
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(soonest))
+    if soonest <= now:
+        return "expired", "最早于 %s 过期" % day
+    if soonest - now <= 86400:
+        return "soon", "将于 %s 到期（24 小时内）" % day
+    return "ok", "有效期至 %s" % day
+
+
 def _diagnose_hint(platform, stage="subs"):
     """复用 internal-grab.py 的诊断函数，把引擎真实报错翻译成人话。"""
     try:
