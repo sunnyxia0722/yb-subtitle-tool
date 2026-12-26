@@ -100,7 +100,7 @@ A：SenseVoice 支持中 / 英 / 日 / 韩 / 粤，自动判语言；口音重�
 
 ## 联系与支持作者
 
-点软件左侧栏底部「关于 / 支持作者」可查看作者信息、个人网站（https://6014590.xyz）、
+点软件左侧栏底部「关于」可查看作者信息、个人网站（https://6014590.xyz）、
 邮箱（6014590@qq.com）和 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases) 更新入口，
 并可自愿展开支付宝收款码。
 

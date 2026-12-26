@@ -70,7 +70,7 @@ LYRIC_LINKS = [
 COOKIE_EXT_URL = "https://chromewebstore.google.com/search/Get%20cookies.txt%20LOCALLY"
 BROWSER_CHOICES = [("Chrome", "chrome"), ("Edge", "edge"),
                    ("Firefox", "firefox"), ("Brave", "brave")]
-# 「关于 / 支持作者」入口：联系方式与自愿支持，不接任何支付接口、不写密钥
+# 「关于」入口：联系方式、更新入口与自愿支持，不接任何支付接口、不写密钥
 ASSETS_DIR = os.path.join(BASE, "资源")
 ABOUT_SITE = "https://6014590.xyz"
 ABOUT_EMAIL = "6014590@qq.com"
@@ -677,7 +677,7 @@ class App:
         about = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=30)
         about.pack(side="bottom", fill="x", padx=12)
         about.pack_propagate(False)
-        about_lb = tk.Label(about, text="○  关于 / 支持作者", font=(FONT, 9),
+        about_lb = tk.Label(about, text="○  关于", font=(FONT, 9),
                             bg=C["sidebar"], fg="#94A3B8", anchor="w")
         about_lb.pack(fill="both", padx=14)
         for w in (about, about_lb):
@@ -712,8 +712,12 @@ class App:
         elif key == "设置":
             self.refresh_settings()
 
-    # ---------- 关于 / 支持作者（侧栏底部入口，不弹启动窗） ----------
+    # ---------- 关于（侧栏底部入口，不弹启动窗） ----------
     def _about_close(self, top):
+        try:
+            top.after_cancel(getattr(top, "_about_anim", None))
+        except Exception:
+            pass
         try:
             top.grab_release()
         except Exception:
@@ -737,13 +741,43 @@ class App:
         top.resizable(False, False)
         top.transient(self.root)
         W, H_COLLAPSED, H_EXPANDED = 480, 390, 712
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - W) // 2)
+        x = max(0, min(x, max(0, sw - W)))
+        # 以展开后的中心为锚点：动画期间中心不动、上下对称自然撑开，避免窗口跳动
+        base_y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - H_EXPANDED) // 2)
+        base_y = max(4, min(base_y, max(4, sh - H_EXPANDED - 4)))
+        top.geometry("%dx%d+%d+%d" % (W, H_COLLAPSED, x,
+                                      base_y + (H_EXPANDED - H_COLLAPSED) // 2))
 
-        def place_center(h):
-            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - W) // 2)
-            y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - h) // 2)
-            top.geometry("%dx%d+%d+%d" % (W, h, x, y))
+        def animate_to(target, on_done=None):
+            """ease-out cubic，约 0.19 秒：起步顺、收尾柔、无回弹，不打断快速连点。"""
+            try:
+                top.after_cancel(getattr(top, "_about_anim", None))
+            except Exception:
+                pass
+            start = max(80, top.winfo_height())
+            if abs(target - start) < 2:
+                top.geometry("%dx%d+%d+%d" % (W, target, x, base_y + (H_EXPANDED - target) // 2))
+                if on_done:
+                    on_done()
+                return
+            steps = 12  # 12 帧 × 16ms ≈ 192ms
+            idx = [0]
 
-        place_center(H_COLLAPSED)
+            def frame():
+                idx[0] += 1
+                t = idx[0] / steps
+                eased = 1.0 - (1.0 - t) ** 3
+                h = int(round(start + (target - start) * eased))
+                yy = base_y + (H_EXPANDED - h) // 2
+                top.geometry("%dx%d+%d+%d" % (W, h, x, yy))
+                if idx[0] < steps:
+                    top._about_anim = top.after(16, frame)
+                elif on_done:
+                    on_done()
+
+            top._about_anim = top.after(16, frame)
         top.protocol("WM_DELETE_WINDOW", lambda: self._about_close(top))
         top._photos = []
         outer = tk.Frame(top, bg=C["card"], padx=24, pady=18)
@@ -815,7 +849,7 @@ class App:
         sp = tk.Frame(outer, bg=C["card"])
         sp.pack(fill="x")
         tk.Label(sp, text="支持作者", font=(FONT, 11, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
-        toggle = btn(sp, "显示收款码", None, primary=False, small=True)
+        toggle = btn(sp, "展开收款码", None, primary=False, small=True)
         toggle.configure(command=lambda: toggle_qr())
         toggle.pack(side="right")
         tk.Label(outer, text="软件永久免费、无广告；赞助完全自愿，不解锁任何功能。\n赞助也不换取技术支持承诺。",
@@ -825,12 +859,15 @@ class App:
         qr_area.pack(fill="x", pady=(0, 8))
         state = {"open": False}
 
-        def toggle_qr():
-            state["open"] = not state["open"]
+        def clear_qr():
             for w in qr_area.winfo_children():
                 w.destroy()
             top._photos = [p for p in top._photos if not getattr(p, "_is_qr", False)]
+
+        def toggle_qr():
+            state["open"] = not state["open"]
             if state["open"]:
+                clear_qr()
                 row = tk.Frame(qr_area, bg=C["card"])
                 row.pack(anchor="w", pady=(10, 0))
                 # 有微信码就并排显示，没有就只显示支付宝；以后换码只替换图片文件
@@ -849,10 +886,10 @@ class App:
                          font=(FONT, 9), bg=C["card"], fg=C["muted"],
                          justify="left").pack(side="left", anchor="n")
                 toggle.configure(text="收起收款码")
-                place_center(H_EXPANDED)
+                animate_to(H_EXPANDED)
             else:
-                toggle.configure(text="显示收款码")
-                place_center(H_COLLAPSED)
+                toggle.configure(text="展开收款码")
+                animate_to(H_COLLAPSED, on_done=clear_qr)
 
         top.grab_set()
         top.focus_set()
