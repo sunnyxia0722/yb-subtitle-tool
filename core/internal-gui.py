@@ -170,21 +170,26 @@ def _parent_bg(parent):
 
 
 class FlatScrollbar(tk.Canvas):
-    """统一风格的竖向滚动条：14px 贴右边、深蓝灰圆角滑块 + 主色轨道，支持拖动/点槽翻页/滚轮。
+    """中性灰悬浮式滚动条：无彩色轨道、内容不溢出时不显示；14px 命中区、8px 圆角滑块，hover 变深变宽。
 
-    直接兼容 yscrollcommand=sb.set 与 command=yview，替换所有系统默认细滚动条。
+    跟 Windows 11 / VS Code 的克制做法一致：滚动条是系统提示件，不是品牌装饰，
+    全软件共用一套灰，不跟主色抢视觉。兼容 yscrollcommand=sb.set 与 command=yview。
     """
     WIDTH = 14
+    THUMB_IDLE = "#CBD5E1"
+    THUMB_HOVER = "#94A3B8"
 
-    def __init__(self, parent, command, bg=None, trough="#2563EB",
-                 thumb="#1E293B", hover="#0F172A"):
+    def __init__(self, parent, command, bg=None, trough=None,
+                 thumb=None, hover=None):
         super().__init__(parent, width=self.WIDTH, bd=0, highlightthickness=0,
                          bg=bg if bg is not None else _parent_bg(parent))
         self._cmd = command
         self._first, self._last = 0.0, 1.0
         self._drag = None
         self._hover = False
-        self._trough, self._thumb, self._hover_clr = trough, thumb, hover
+        self._trough = trough        # 默认 None：不画轨道，与容器背景融为一体
+        self._thumb = thumb or self.THUMB_IDLE
+        self._hover_clr = hover or self.THUMB_HOVER
         self.bind("<Configure>", lambda e: self._redraw())
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._motion)
@@ -199,15 +204,15 @@ class FlatScrollbar(tk.Canvas):
     def _geom(self):
         h = self.winfo_height()
         span = max(0.0, min(1.0, self._last - self._first))
-        if h < 16 or span >= 0.999:
+        if h < 16 or span >= 0.999:     # 没有可滚动内容：完全不画
             return None
-        avail = h - 4
-        th_len = max(30, min(avail, int(avail * span)))
-        y0 = 2 + int((avail - th_len) * (self._first / max(1e-6, 1.0 - span)))
+        avail = h - 6
+        th_len = max(30, min(int(avail * 0.65), int(avail * span)))
+        y0 = 3 + int((avail - th_len) * (self._first / max(1e-6, 1.0 - span)))
         return y0, y0 + th_len, span
 
-    def _pill(self, y0, y1, color):
-        x0, x1 = 2, self.WIDTH  # 右侧贴齐窗口边，左侧留 2px 呼吸
+    def _pill(self, y0, y1, color, active=False):
+        x0, x1 = (2, 12) if active else (3, 11)   # hover 变宽，贴右留 2~3px 呼吸
         r = (x1 - x0) // 2
         if y1 - y0 <= 2 * r:
             self.create_oval(x0, y0, x1, y1, fill=color, outline="")
@@ -221,11 +226,13 @@ class FlatScrollbar(tk.Canvas):
         h = self.winfo_height()
         if h < 16:
             return
-        self._pill(0, h, self._trough)
+        if self._trough:                # 默认透明轨道，不铺满整条底色
+            self._pill(0, h, self._trough)
         g = self._geom()
         if g:
             y0, y1, _ = g
-            self._pill(y0, y1, self._hover_clr if (self._hover or self._drag) else self._thumb)
+            active = bool(self._hover or self._drag)
+            self._pill(y0, y1, self._hover_clr if active else self._thumb, active)
 
     def _press(self, e):
         g = self._geom()
@@ -239,9 +246,9 @@ class FlatScrollbar(tk.Canvas):
         if not self._drag:
             return
         off, th_len = self._drag
-        avail = max(1, self.winfo_height() - 4)
+        avail = max(1, self.winfo_height() - 6)
         span = self._last - self._first
-        frac = max(0.0, min(1.0, (e.y - off - 2) / max(1, avail - th_len)))
+        frac = max(0.0, min(1.0, (e.y - off - 3) / max(1, avail - th_len)))
         self._cmd("moveto", frac * max(0.0, 1.0 - span))
 
     def _release(self, e):
