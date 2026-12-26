@@ -199,7 +199,7 @@ def main():
     print("=" * 56)
     url = read_link()
     if not url:
-        print("\n没读到链接，请从「启动 YB Scribe.vbs」桌面窗口发起任务。")
+        print("\n没读到链接，请从「YBScribe.exe」桌面窗口发起任务。")
         return
     bvid = extract_bvid(url)
     if not bvid:

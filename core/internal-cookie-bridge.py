@@ -16,7 +16,7 @@
 安全边界：
 - 只绑定 127.0.0.1，不对外网开放；
 - 配对码校验，扩展须拿到本包生成的配对码才能推送；
-- 只接收 youtube.com / google.com 域的 Netscape Cookie 文本，不落任何其它站点数据；
+- 只接收 youtube.com / google.com 与 bilibili.com 域的 Netscape Cookie 文本，不落任何其它站点数据；
 - 配对码与同步状态都写在包内「运行环境」，不写注册表、不写 AppData。
 """
 import json
@@ -35,6 +35,7 @@ STATUS_FILE = os.path.join(RUNTIME, "扩展同步状态.json")
 # 扩展同步的登录态单独存，不覆盖「Cookie」文件夹里用户手动导入的文件；
 # 这样调度时能严格按「扩展登录态 → 本地 Cookie → 免 Cookie」的优先级执行。
 EXT_COOKIE_FILE = os.path.join(RUNTIME, "扩展同步_cookies.txt")
+EXT_BILI_COOKIE_FILE = os.path.join(RUNTIME, "扩展同步_bilibili_cookies.txt")
 EXT_DIR = os.path.join(BASE, "扩展")
 PORTS = range(38491, 38500)
 
@@ -168,11 +169,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
         # 先规整 Netscape 第 2 列（旧版扩展写反过），再校验；绝不让坏文件落盘
         text = auto.normalize_netscape(str(data.get("text") or ""))
-        # 只认 YouTube 登录态，避免空 Cookie / 其它站点把已配置的有效 Cookie 冲掉
         ok, msg = auto.validate_cookie_text(text, "youtube")
         if not ok:
             self._json({"ok": False, "error": msg}, 400)
             return
+        # v1.2.0 扩展同时同步 B站登录态；老扩展只发 text，此时保留已有 B站文件不动
+        bili_text = str(data.get("bili_text") or "")
+        bili_count = 0
+        if bili_text:
+            bili_text = auto.normalize_netscape(bili_text)
+            b_ok, b_msg = auto.validate_cookie_text(bili_text, "bilibili")
+            if b_ok:
+                try:
+                    with open(EXT_BILI_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(bili_text.replace("\r\n", "\n").strip() + "\n")
+                    bili_count = sum(1 for ln in bili_text.splitlines()
+                                     if ln.strip() and not ln.lstrip().startswith("#"))
+                except Exception:
+                    pass  # B站文件写失败不影响 YouTube 主链路
         try:
             os.makedirs(RUNTIME, exist_ok=True)
             with open(EXT_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
@@ -183,30 +197,32 @@ class _Handler(BaseHTTPRequestHandler):
         browser = str(data.get("browser") or "浏览器")[:40]
         count = sum(1 for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
         _write_status(last_sync=time.time(), browser=browser, count=count,
+                      bili_count=bili_count,
                       cookie_file=os.path.basename(EXT_COOKIE_FILE),
                       ext_ok=True, ext_error="", ext_browser=browser,
                       ext_version=str(data.get("version") or "")[:20])
-        self._json({"ok": True, "msg": msg, "count": count})
+        self._json({"ok": True, "msg": msg, "count": count, "bili_count": bili_count})
 
 
 def repair_ext_cookie_file():
     """启动/同步前就地修复旧版扩展留下的坏格式文件，避免 yt-dlp 加载失败。"""
-    try:
-        with open(EXT_COOKIE_FILE, "r", encoding="utf-8", errors="ignore") as f:
-            raw = f.read()
-    except Exception:
-        return False
-    fixed = auto.normalize_netscape(raw)
-    if raw.replace("\r\n", "\n").strip() == fixed.strip():
-        return True
-    if not auto.netscape_parseable(fixed):
-        return False
-    try:
-        with open(EXT_COOKIE_FILE, "w", encoding="utf-8", newline="\n") as f:
-            f.write(fixed)
-        return True
-    except Exception:
-        return False
+    for path in (EXT_COOKIE_FILE, EXT_BILI_COOKIE_FILE):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read()
+        except Exception:
+            continue
+        fixed = auto.normalize_netscape(raw)
+        if raw.replace("\r\n", "\n").strip() == fixed.strip():
+            continue
+        if not auto.netscape_parseable(fixed):
+            continue
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(fixed)
+        except Exception:
+            pass
+    return True
 
 
 def start():

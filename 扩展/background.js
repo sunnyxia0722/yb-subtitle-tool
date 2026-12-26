@@ -1,8 +1,9 @@
-/* YB Scribe 登录态同步扩展（MV3，v1.1.1）
- * 只读取当前 profile 的 youtube.com / google.com Cookie，
- * 经配对码校验后推送到本机 127.0.0.1 的 YB Scribe 服务。
+/* YB Scribe 登录态同步扩展（MV3，v1.2.0）
+ * 只读取当前 profile 的 youtube.com / google.com / bilibili.com Cookie，
+ * 经配对码校验后按平台分开推送到本机 127.0.0.1 的 YB Scribe 服务。
  * 不上传外网、不读其它站点、不碰浏览器加密层。
  *
+ * v1.2.0 新增：同步 B站登录态（SESSDATA 等），让 B站与 YouTube 统一走「有 Cookie 优先」。
  * v1.1.1 修复：Netscape 第 2 列 domain_specified 与域名前导点写反，
  * 导致 http.cookiejar / yt-dlp 报「invalid Netscape format cookies file」。
  *
@@ -12,13 +13,16 @@
  *   3) 每 30 秒定时同步一次内容校验（内容无变化不重写文件）。
  * 所有网络请求均带超时，绝不出现「同步中…」永久卡住。
  */
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 const PORTS = [38491, 38492, 38493, 38494, 38495, 38496, 38497, 38498, 38499];
-const ALLOW = ['youtube.com', 'google.com', 'youtube-nocookie.com'];
-const LOGIN_KEYS = ['SAPISID', 'HSID', 'SSID', 'LOGIN_INFO',
+const YT_ALLOW = ['youtube.com', 'google.com', 'youtube-nocookie.com'];
+const BILI_ALLOW = ['bilibili.com'];
+const ALLOW = YT_ALLOW.concat(BILI_ALLOW);
+const YT_KEYS = ['SAPISID', 'HSID', 'SSID', 'LOGIN_INFO',
   '__Secure-3PAPISID', '__Secure-3PSID', '__Secure-1PAPISID',
   '__Secure-1PSID', '__Secure-3PSIDTS', '__Secure-1PSIDTS',
   '__Secure-3PSIDCC', '__Secure-1PSIDCC', '__Secure-BUCKET'];
+const BILI_KEYS = ['SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5', 'sid'];
 
 let portCache = null;
 let syncing = false;
@@ -43,7 +47,7 @@ function browserName() {
   return 'Chrome';
 }
 
-function toNetscape(cookies) {
+function toNetscape(cookies, allow, loginKeys) {
   const lines = [
     '# Netscape HTTP Cookie File',
     '# 由 YB Scribe 浏览器扩展从当前已登录浏览器自动同步',
@@ -53,8 +57,8 @@ function toNetscape(cookies) {
   for (const c of cookies) {
     const raw = String(c.domain || '').toLowerCase();
     const d = raw.replace(/^\.+/, '');
-    if (!ALLOW.some(suf => d === suf || d.endsWith('.' + suf))) continue;
-    if (LOGIN_KEYS.includes(c.name)) loggedIn = true;
+    if (!allow.some(suf => d === suf || d.endsWith('.' + suf))) continue;
+    if (loginKeys.includes(c.name)) loggedIn = true;
     // Netscape 第 2 列 domain_specified（包含子域）必须为 TRUE 当且仅当第 1 列域名以 '.' 开头。
     // Chrome 的 hostOnly=true 表示仅限该主机 -> FALSE；域 Cookie -> TRUE 且加前导点。
     const hostOnly = c.hostOnly === true || (c.hostOnly === undefined && !raw.startsWith('.'));
@@ -120,38 +124,45 @@ async function doSync(manual, force) {
     return { ok: false, error: msg, version: VERSION };
   }
   const cookies = await getCookies();
-  const made = toNetscape(cookies);
-  if (!made.loggedIn) {
-    const msg = '当前浏览器还没登录 YouTube，请先在地址栏登录一次';
+  const yt = toNetscape(cookies, YT_ALLOW, YT_KEYS);
+  const bili = toNetscape(cookies, BILI_ALLOW, BILI_KEYS);
+  if (!yt.loggedIn && !bili.loggedIn) {
+    const msg = '当前浏览器还没登录 YouTube 或 B站，请先在地址栏登录一次';
     await reportState({ ok: false, error: msg, at: Date.now() }, bridge);
     chrome.action.setBadgeText({ text: '!' });
     return { ok: false, error: msg, version: VERSION };
   }
+  const sig = yt.text + '\n@@BILI@@\n' + bili.text;
+  const count = yt.count + bili.count;
   // 内容完全相同且配对码没变时，不重复写盘（避免和 yt-dlp 读文件抢 IO）
-  if (!force && made.text === lastCookieSig && bridge.code === lastPushCode
+  if (!force && sig === lastCookieSig && bridge.code === lastPushCode
       && Date.now() - lastPushAt < 60000) {
-    const msg = '已同步 ' + made.count + ' 条登录态（无变化）';
-    await reportState({ ok: true, error: msg, count: made.count, at: Date.now() }, bridge);
+    const msg = '已同步 ' + count + ' 条登录态（无变化）';
+    await reportState({ ok: true, error: msg, count: count, at: Date.now() }, bridge);
     chrome.action.setBadgeBackgroundColor({ color: '#16A34A' });
     chrome.action.setBadgeText({ text: '✓' });
-    return { ok: true, error: msg, count: made.count, version: VERSION };
+    return { ok: true, error: msg, count: count, version: VERSION };
   }
   const r = await fetchJson('http://127.0.0.1:' + bridge.port + '/sync', {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ code: bridge.code, text: made.text, browser: browserName(), version: VERSION })
+    body: JSON.stringify({
+      code: bridge.code, text: yt.text, bili_text: bili.text,
+      browser: browserName(), version: VERSION
+    })
   }, 3000);
   const ok = r.ok && r.data && r.data.ok;
-  const msg = ok ? ('已同步 ' + made.count + ' 条登录态') : ((r.data && r.data.error) || '同步失败');
+  const msg = ok ? ('已同步 ' + count + ' 条登录态（YouTube ' + yt.count + ' / B站 ' + bili.count + '）')
+                 : ((r.data && r.data.error) || '同步失败');
   if (ok) {
-    lastCookieSig = made.text;
+    lastCookieSig = sig;
     lastPushCode = bridge.code;
     lastPushAt = Date.now();
   }
-  await reportState({ ok, error: ok ? '' : msg, count: made.count, port: bridge.port, at: Date.now() }, bridge);
+  await reportState({ ok, error: ok ? '' : msg, count: count, port: bridge.port, at: Date.now() }, bridge);
   chrome.action.setBadgeBackgroundColor({ color: ok ? '#16A34A' : '#DC2626' });
   chrome.action.setBadgeText({ text: ok ? '✓' : '!' });
-  return { ok, error: msg, count: made.count, version: VERSION };
+  return { ok, error: msg, count: count, version: VERSION };
 }
 
 async function sync(manual, force) {

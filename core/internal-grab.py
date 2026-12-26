@@ -631,8 +631,8 @@ def diagnose(out, platform):
         return "视频已删除或设为私密。", False
     if "video is unavailable" in low or "video unavailable" in low:
         return ("视频在当前网络/Cookie 下不可用（多为代理 IP 或登录态问题）。"
-                "建议换一个代理节点、或重新导出 Cookie；下面仍尝试从音频转文字。" if platform == "youtube"
-                else "视频不可访问，建议重新导出 Cookie 再试。"), True
+                "建议换一个代理节点，或在扩展浏览器登录一次；下面仍尝试从音频转文字。" if platform == "youtube"
+                else "视频不可访问，会在扩展浏览器登录一次后自动同步登录态；下面仍尝试从音频转文字。"), True
     # 网络 / 代理
     if "unable to download" in low or "connection" in low or "timed out" in low or "ssl" in low:
         return ("网络请求失败，YouTube 请检查代理是否开启、或换个节点重试。" if platform == "youtube"
@@ -668,7 +668,8 @@ def diagnose(out, platform):
 
     # ---- B站 专属 ----
     if "sign in to confirm" in low or "members only" in low or "premium member" in low:
-        return tip("该视频需要登录或大会员。可试：重新导出 Cookie 放进「Cookie」文件夹；仍不行则该内容需会员。"), False
+        return tip("该视频需要登录或大会员。不用导出 TXT：在已装扩展的浏览器登录一次 B站，登录态会自动同步；"
+                   "仍不行说明该内容确实需要大会员。"), False
     return tip("B站抓字幕失败，可把运行日志截图发来排查。"), True
 
 
@@ -1109,7 +1110,7 @@ def main():
 
     url = read_link()
     if not url:
-        print("\n[提示] 没读到链接，请从「启动 YB Scribe.vbs」桌面窗口发起任务。")
+        print("\n[提示] 没读到链接，请从「YBScribe.exe」桌面窗口发起任务。")
         return
 
     platform = detect_platform(url)

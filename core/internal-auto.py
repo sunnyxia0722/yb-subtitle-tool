@@ -27,6 +27,7 @@ AUDIO_EXTS = ("*.webm", "*.m4a", "*.mp3", "*.opus", "*.mp4", "*.aac", "*.flac", 
 COOKIE_DIR = os.path.join(BASE, "Cookie")
 RUNTIME = os.path.join(BASE, "运行环境")
 EXT_COOKIE_FILE = os.path.join(RUNTIME, "扩展同步_cookies.txt")
+EXT_BILI_COOKIE_FILE = os.path.join(RUNTIME, "扩展同步_bilibili_cookies.txt")
 
 CORE = os.path.dirname(os.path.abspath(__file__))
 ENGINE_A = os.path.join(CORE, "internal-grab.py")
@@ -346,17 +347,18 @@ def cookie_file(platform):
     return best
 
 
-def ext_cookie_file():
-    """扩展同步下来的 YouTube 登录态，优先级高于「Cookie」文件夹里的手动导入文件。
-    文件在「运行环境」内，打包分发时不随包发布；只认含 YouTube 凭证的 Netscape 文本。"""
-    if not os.path.isfile(EXT_COOKIE_FILE):
+def ext_cookie_file(platform="youtube"):
+    """扩展同步下来的登录态（按平台分开存），优先级高于「Cookie」文件夹里的手动导入文件。
+    文件在「运行环境」内，打包分发时不随包发布；只认含对应平台凭证的 Netscape 文本。"""
+    path = EXT_BILI_COOKIE_FILE if platform == "bilibili" else EXT_COOKIE_FILE
+    if not os.path.isfile(path):
         return None
     try:
-        with open(EXT_COOKIE_FILE, "r", encoding="utf-8", errors="ignore") as f:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
             head = f.read(65536)
     except Exception:
         return None
-    return EXT_COOKIE_FILE if is_cookie_text(head, "youtube") else None
+    return path if is_cookie_text(head, platform) else None
 
 
 def normalize_netscape(text):
@@ -544,5 +546,5 @@ def _diagnose_hint(platform, stage="subs", output=None):
 
 
 if __name__ == "__main__":
-    print("YB Scribe 是桌面窗口程序，请双击「启动 YB Scribe.vbs」打开。")
+    print("YB Scribe 是桌面窗口程序，请双击「YBScribe.exe」打开。")
     print("\n可直接关闭窗口。")

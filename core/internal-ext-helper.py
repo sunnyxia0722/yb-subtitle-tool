@@ -333,9 +333,21 @@ def detect_installed(browser_key):
     return res
 
 
-def installed_all():
-    """汇总所有浏览器里的扩展安装情况，供界面启动自检。"""
-    return {k: detect_installed(k) for k in EXT_PAGES}
+_INSTALLED_CACHE = {"ts": 0.0, "data": {}}
+
+
+def installed_all(force=False):
+    """汇总所有浏览器里的扩展安装情况，供界面启动自检。
+
+    每个浏览器都要 json.load 几 MB 的 Secure Preferences，主线程每 6 秒全扫一次会
+    明显卡顿；这里缓存 30 秒，仅在主动要求刷新时重扫。
+    """
+    now = time.time()
+    if not force and _INSTALLED_CACHE["data"] and now - _INSTALLED_CACHE["ts"] < 30:
+        return dict(_INSTALLED_CACHE["data"])
+    data = {k: detect_installed(k) for k in EXT_PAGES}
+    _INSTALLED_CACHE.update(ts=now, data=data)
+    return dict(data)
 
 
 def _proc_ids(procname):
@@ -507,6 +519,29 @@ def open_ext_page(browser_key, exe):
         # 偶尔首次按键丢失，再补一次
         _navigate_ext_page(hwnd, url)
     return hwnd
+
+
+def open_login_page(browser_key, exe, url):
+    """在装了扩展的同一浏览器 profile 里新开窗口直达登录页，供用户登录一次。
+
+    不改写用户当前窗口的标签页，也不自动关掉新窗口：用户在这个窗口登录完成后，
+    扩展的 cookies.onChanged 会立即把新登录态同步给本软件。
+    """
+    procname = PROC_NAMES.get(browser_key, "chrome")
+    before = set(_browser_windows(procname))
+    if exe:
+        try:
+            subprocess.Popen([exe, "--new-window", url], cwd=os.path.dirname(exe))
+            if _wait_new_window(procname, before, timeout=8):
+                return True
+        except Exception:
+            pass
+    import webbrowser
+    try:
+        webbrowser.open(url)
+        return True
+    except Exception:
+        return False
 
 
 def close_helper_window(hwnd):

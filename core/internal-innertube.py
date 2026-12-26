@@ -238,7 +238,7 @@ def main():
     print("=" * 56)
     url = read_link()
     if not url:
-        print("错误：没读到视频链接，请从「启动 YB Scribe.vbs」桌面窗口发起任务。")
+        print("错误：没读到视频链接，请从「YBScribe.exe」桌面窗口发起任务。")
         return
     if "youtube.com" not in url and "youtu.be" not in url:
         print("错误：这条路线只支持 YouTube 链接。")

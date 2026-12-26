@@ -4,7 +4,7 @@
 打包绿色版 zip（打包清单）：从「字幕工具-绿色版」文件夹生成 dist/YB-Scribe-v<版本>-win64-portable.zip，
 并在 dist/SHA256SUMS.txt 写出压缩包校验值。
 规则：绿色、解压即用；排除真实 Cookie、用户产出、临时文件、个人配置，只保留程序与说明。
-清单集中在本文件顶部常量里，新增排除项只改这里；打包末尾做五项安全检查。
+清单集中在本文件顶部常量里，新增排除项只改这里；打包末尾做六项安全检查。
 用法：python pack.py
 """
 import os
@@ -34,6 +34,8 @@ EXCLUDE_PATTERNS = (
 )
 # 这些“空壳”目录要在 zip 里保留（建目录项），方便解压后直接使用
 KEEP_EMPTY_DIRS = ("输出/", "音频/", "日志/", "模型缓存/", "Cookie/")
+# zip 解压根目录只允许这两个文件（最终用户交付目录极简原则）
+ALLOWED_ROOT_FILES = {"使用说明.txt", "YBScribe.exe"}
 # 已废弃的黑窗口入口/旧模块，不允许混入发行包（回归门禁）
 OBSOLETE_FILES = {
     "步骤1：输入链接.txt", "步骤2：一键抓字幕.bat", "备用步骤（前两步失败才用）.bat",
@@ -85,7 +87,7 @@ def main():
     with open(SHA_FILE, "w", encoding="utf-8", newline="\n") as f:
         f.write("%s  %s\n" % (h.hexdigest(), os.path.basename(OUT_ZIP)))
     print("SHA-256：", h.hexdigest())
-    # 五项安全检查：真实 Cookie / 用户输出 / 个人配置 / 临时区 / 废弃旧入口
+    # 六项安全检查：真实 Cookie / 用户输出 / 个人配置 / 临时区 / 废弃旧入口 / 根目录极简
     with zipfile.ZipFile(OUT_ZIP) as z:
         # 只检查真实文件，忽略 KEEP_EMPTY_DIRS 生成的空目录项
         names = [n for n in z.namelist() if not n.endswith("/")]
@@ -96,13 +98,18 @@ def main():
         bad_cfg = [n for n in names if n.endswith("配置.json")]
         bad_tmp = [n for n in names if "/运行环境/_tmp/" in n]
         bad_old = [n for n in names if n.split("/", 1)[-1] in OBSOLETE_FILES]
-        print("安全检查：Cookie=%s / 输出音频模型=%s / 个人配置=%s / 临时区=%s / 旧入口=%s" % (
+        prefix = TOP_DIR + "/"
+        bad_root = [n[len(prefix):] for n in names
+                    if n.startswith(prefix) and "/" not in n[len(prefix):]
+                    and n[len(prefix):] not in ALLOWED_ROOT_FILES]
+        print("安全检查：Cookie=%s / 输出音频模型=%s / 个人配置=%s / 临时区=%s / 旧入口=%s / 根目录=%s" % (
             "干净" if not bad_cookie else "泄露 " + str(bad_cookie),
             "干净" if not bad_out else "泄露 " + str(bad_out[:5]),
             "干净" if not bad_cfg else "泄露 " + str(bad_cfg),
             "干净" if not bad_tmp else "残留 " + str(bad_tmp[:5]),
-            "干净" if not bad_old else "残留 " + str(bad_old)))
-        if bad_cookie or bad_out or bad_cfg or bad_tmp or bad_old:
+            "干净" if not bad_old else "残留 " + str(bad_old),
+            "极简" if not bad_root else "多余的 " + str(bad_root)))
+        if bad_cookie or bad_out or bad_cfg or bad_tmp or bad_old or bad_root:
             raise SystemExit("打包安全检查未通过，请检查排除清单后重新打包。")
 
 

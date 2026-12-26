@@ -230,11 +230,18 @@ def youtube_login_hint(key):
             con = sqlite3.connect(tmp)
             try:
                 names = set(r[0] for r in con.execute(
-                    "SELECT DISTINCT name FROM cookies WHERE host_key LIKE '%youtube.com%'"))
+                    "SELECT DISTINCT name FROM cookies "
+                    "WHERE host_key LIKE '%youtube.com%' OR host_key LIKE '%bilibili.com%'"))
             finally:
                 con.close()
-            if names & set(MODERN_KEYS) or "SID" in names:
+            yt = bool(names & set(MODERN_KEYS) or "SID" in names)
+            bili = "SESSDATA" in names
+            if yt and bili:
+                return "已登录 YouTube / B站"
+            if yt:
                 return "已登录 YouTube"
+            if bili:
+                return "已登录 B站"
         except Exception:
             continue
         finally:
@@ -245,17 +252,23 @@ def youtube_login_hint(key):
     return ""
 
 
+_BROWSER_CACHE = {}
+
+
 def detect_window_browsers():
-    """探测本机已安装的浏览器。
+    """探测本机已安装的浏览器（结果在本进程内缓存，避免每次重扫注册表与 Cookie 元数据）。
 
     返回 [(显示名, key, exe, mode, login_hint), ...]；mode 为 chromium（可装扩展）或 manual。
     """
+    if _BROWSER_CACHE:
+        return list(_BROWSER_CACHE["items"])
     out = []
     for name, key, mode in WINDOW_BROWSERS:
         exe = find_browser(key)
         if exe:
             out.append((name, key, exe, mode, youtube_login_hint(key)))
-    return out
+    _BROWSER_CACHE["items"] = out
+    return list(out)
 
 
 def _system_proxy():
@@ -383,7 +396,8 @@ def test_cookie_live(cookie_path, timeout=25):
     low = out.lower()
     for mark in BAD_COOKIE_MARKS:
         if mark in low:
-            return "bad", "YouTube 已不接受这份 Cookie（%s），请点「更换 Cookie」重新登录。" % mark
+            return "bad", ("YouTube 未接受这份 Cookie（%s）。不用手动导出 TXT："
+                           "在已装扩展的浏览器登录一次 YouTube，扩展会自动同步登录态。" % mark)
     if r.returncode == 0:
         title = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
         if title:
@@ -413,7 +427,8 @@ def test_bili_cookie_live(cookie_path, timeout=12):
             sess = cols[6].strip()
             break
     if not sess:
-        return "bad", "B站 Cookie 里没有 SESSDATA，请去已登录的 B站页面重新导出。"
+        return "bad", ("B站 Cookie 里没有 SESSDATA（当前浏览器未认出 B站登录态）。"
+                       "不用导出 TXT：在已装扩展的浏览器登录一次 B站，扩展会自动同步。")
 
     req = urllib.request.Request(
         BILI_NAV_URL,
@@ -437,6 +452,7 @@ def test_bili_cookie_live(cookie_path, timeout=12):
         uname = inner.get("uname") or ""
         return "ok", "测试通过：B站 Cookie 有效%s" % ("（账号：%s）" % uname if uname else "")
     if code == 0 or code == -101:
-        return "bad", "B站 未认出登录态（SESSDATA 可能已失效），请重新导出 Cookie。"
-    return "bad", "B站 验证返回异常（code=%s：%s），请重新导出 Cookie。" % (
+        return "bad", ("B站 未认出登录态（SESSDATA 已失效或浏览器未登录 B站）。"
+                       "不用导出 TXT：在已装扩展的浏览器登录一次 B站，扩展会自动同步。")
+    return "bad", "B站 验证返回异常（code=%s：%s）。不用导出 TXT：请确认网络或在扩展浏览器重新登录 B站。" % (
         code, data.get("message", ""))

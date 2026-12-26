@@ -25,6 +25,7 @@ COOKIE_DIR = os.path.join(BASE, "Cookie")
 CONFIG_FILE = os.path.join(BASE, "运行环境", "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
+_YTDLP_VER_CACHE = {"text": "", "ts": 0.0}   # yt-dlp 版本号缓存，避免切设置页同步起子进程卡界面
 
 # 加载总控模块（文件名带连字符，须用 importlib）
 import importlib.util
@@ -334,6 +335,8 @@ class App:
         self.guide_win = None         # 当前打开的 Cookie 引导窗
         self._title_fix_tried = set() # 目录后台补全标题时已试过的来源链接，避免重复请求
         self._title_fix_running = False
+        self._cookie_autofix = {}     # platform -> 自动重载扩展刷新登录态的状态
+        self._login_page_opened = set()  # 本次运行已自动打开过登录页的平台，避免反复弹窗
         # 方式 A 扩展可选浏览器：Chromium 系全支持，已登录 YouTube 的排最前并默认选中
         self.window_browsers = browser_mod.detect_window_browsers()
         ext_items = [x for x in self.window_browsers if x[3] == "chromium"]
@@ -341,7 +344,7 @@ class App:
         self.ext_browser_map = {}
         ext_choices = []
         for name, key, exe, mode, hint in ext_items:
-            disp = name + (" · 已登录 YouTube（推荐）" if hint else "")
+            disp = name + (" · %s（推荐）" % hint if hint else "")
             ext_choices.append(disp)
             self.ext_browser_map[disp] = key
         self.ext_browser_var = tk.StringVar(value=ext_choices[0] if ext_choices else "")
@@ -379,23 +382,30 @@ class App:
         self.root.after(80, self._poll)
         self.root.after(6000, self._tick_bridge)
         self.root.after(1000, self._tick_queue_elapsed)
-        self._start_proxy_probe()          # 打开软件即后台自检出口，不阻塞界面
+        self.root.after(1200, self._start_proxy_probe)  # 窗口先出来再后台自检出口，避免抢首屏
 
     def _refresh_bridge_label(self):
         if hasattr(self, "bridge_label"):
             self.bridge_label.configure(text=bridge.bridge_text())
 
     def _tick_bridge(self):
-        """每 6 秒刷新一次扩展同步状态，让界面及时反映「已连接」。"""
+        """每 6 秒轻量刷新扩展状态；重卡片只在同步变化或满 60 秒时刷新，避免主线程卡顿。"""
         self._refresh_bridge_label()
-        ts = (bridge.status().get("last_sync") or 0)
-        if getattr(self, "_last_bridge_sync_ts", None) != ts:
+        st = bridge.status()
+        ts = (st.get("last_sync") or 0)
+        ext_at = (st.get("ext_at") or 0)
+        changed = (getattr(self, "_last_bridge_sync_ts", None) != ts
+                   or getattr(self, "_last_bridge_ext_at", None) != ext_at)
+        now = time.time()
+        if changed:
             self._last_bridge_sync_ts = ts
+            self._last_bridge_ext_at = ext_at
             self._paint_badge()
             self._sync_mode_from_state()
-            if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
-                self._refresh_bridge_card()
-        if getattr(self, "current_page", "") == "Cookie" and hasattr(self, "bridge_state_label"):
+        if (getattr(self, "current_page", "") == "Cookie"
+                and hasattr(self, "bridge_state_label")
+                and (changed or now - getattr(self, "_last_bridge_card_ts", 0) >= 60)):
+            self._last_bridge_card_ts = now
             self._refresh_bridge_card()
         self.root.after(6000, self._tick_bridge)
 
@@ -1014,16 +1024,22 @@ class App:
                 steps.append(("下载并保留音频", auto.ENGINE_A, ["--audio-only"], yt_ck_env))
             return steps
         if task["plat"] == "bilibili":
-            bili_ck = auto.cookie_file("bilibili")
-            steps = [("方案 1：B站免登录字幕直取（快，不下载音频）", auto.ENGINE_B, None, {})]
+            # 双平台统一「有 Cookie 优先」：扩展同步登录态 → 手动导入 Cookie → 免 Cookie → 音频转写
+            bili_ck = auto.ext_cookie_file("bilibili") or auto.cookie_file("bilibili")
+            from_ext = bili_ck == auto.ext_cookie_file("bilibili")
+            steps = []
             if bili_ck:
-                steps.append(("方案 2：带 B站 Cookie 直抓字幕（不下载音频）",
+                steps.append(("方案 1：%s直抓 B站字幕（优先，不下载音频）" %
+                              ("扩展登录态" if from_ext else "带 B站 Cookie"),
                               auto.ENGINE_A, ["--no-asr"] + extra,
                               {"YB_SCRIBE_COOKIE_FILE": bili_ck}))
-            steps.append(("方案 3：%s" % yt_asr_step[0], auto.ENGINE_A,
-                          ["--asr-only"] + extra, {}))
+            steps.append(("方案 %d：B站免登录字幕直取（快，不下载音频）" % (len(steps) + 1),
+                          auto.ENGINE_B, None, {}))
+            steps.append(("方案 %d：%s" % (len(steps) + 1, yt_asr_step[0]),
+                          auto.ENGINE_A, ["--asr-only"] + extra, {}))
             if want == "both":
-                steps.append(("方案 4：下载并保留音频", auto.ENGINE_A, ["--audio-only"], yt_ck_env))
+                steps.append(("方案 %d：下载并保留音频" % (len(steps) + 1),
+                              auto.ENGINE_A, ["--audio-only"], yt_ck_env))
             return steps
         steps = []
         if ext_ck:
@@ -1362,8 +1378,8 @@ class App:
         tk.Label(outer, text="YouTube 需要一次登录态 Cookie", font=(FONT, 15, "bold"),
                  bg=C["bg"], fg=C["text"]).pack(anchor="w")
         tk.Label(outer, text="队列里有 YouTube 链接：现在会自动按「有 Cookie 直抓 → 免 Cookie 直取 → 音频转写」跑；"
-                             "配好 Cookie 后每条 YouTube 都会优先走更稳的带 Cookie 直抓。B站视频不需要 Cookie，"
-                             "可按「免 Cookie 直取 → 有 Cookie 直抓 → 音频转写」自动跑。",
+                             "配好 Cookie 后每条 YouTube 都会优先走更稳的带 Cookie 直抓。B站同样统一"
+                             "「有 Cookie 优先」，没有登录态时自动接着试免 Cookie / 音频转写，不会卡住。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"], wraplength=620,
                  justify="left").pack(anchor="w", pady=(6, 12))
 
@@ -1891,6 +1907,9 @@ class App:
                 elif item[0] == "task_done":
                     self.on_task_done(item[1], item[2], item[3], item[4],
                                       item[5] if len(item) > 5 else "")
+                elif item[0] == "ytdlp_ver":
+                    if hasattr(self, "ytdlp_ver"):
+                        self.ytdlp_ver.configure(text=item[1])
                 elif item[0] == "ytdlp_done":
                     self.running = False
                     self.set_mode(self.mode)
@@ -1906,11 +1925,34 @@ class App:
                     if ok:
                         self._after_cookie_installed("界面导入")
                 elif item[0] == "cookie_test":
-                    _platform, level, msg = item[1], item[2], item[3]
+                    platform, level, msg, before_sync, auto = (
+                        item[1], item[2], item[3], item[4], item[5])
                     ok = (level == "ok")
                     self.cookie_test_status.configure(
                         text="● " + msg, fg=C["ok"] if ok else C["bad"])
-                    self._update_cookie_test_buttons()
+                    if ok or level != "bad" or auto:
+                        self._cookie_autofix.pop(platform, None)
+                        self._update_cookie_test_buttons()
+                        if auto and level == "bad":
+                            self._set_cookie_status(
+                                self.cookie_test_status, False,
+                                self._cookie_fix_advice(platform, True))
+                            self._maybe_open_login_page(platform)
+                    else:
+                        self._try_autofix_cookie(platform, before_sync)
+                elif item[0] == "cookie_autofix_done":
+                    platform, fresh_sync = item[1], item[2]
+                    self._cookie_autofix.pop(platform, None)
+                    if fresh_sync:
+                        self.on_test_cookie(platform, _auto=True)
+                    else:
+                        self._set_cookie_status(
+                            self.cookie_test_status, False,
+                            self._cookie_fix_advice(platform, False))
+                        self._update_cookie_test_buttons()
+                        self._maybe_open_login_page(platform)
+                elif item[0] == "cookie_note":
+                    self.cookie_test_status.configure(text="● " + item[1], fg=item[2])
         except queue.Empty:
             pass
         self._render_progress()   # 每秒刷新已用时间与预计结束时间
@@ -1942,8 +1984,8 @@ class App:
         p = self._page("Cookie")
         inner = scrollable(p)
         tk.Label(inner, text="Cookie 设置", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(inner, text="YouTube 需要登录态：按下方「方式 A」一键装一次扩展，直接复用日常浏览器已登录的 YouTube，"
-                             "不用另输密码、不用手动改 TXT 文件；只在装不了扩展时才用备用导入。",
+        tk.Label(inner, text="YouTube / B站 统一「有 Cookie 优先」：按下方「方式 A」一键装一次扩展，直接复用日常浏览器已登录的"
+                             " YouTube 与 B站登录态，不用另输密码、不用手动改 TXT 文件；只在装不了扩展时才用备用导入。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
 
         # 方式 A：用自带扩展直接复用日常浏览器已登录的 YouTube 会话，免登录
@@ -1953,13 +1995,14 @@ class App:
         bc.pack(fill="x")
         label(bc, "方式 A · 复用日常浏览器登录态（装一次扩展，不用再登录）", 11, True, C["primary"]).pack(anchor="w")
         label(bc, "在下方选择你平时已登录 YouTube 的浏览器（自动检测本机已装浏览器并标注登录状态），"
-                  "加载一次包内「扩展」文件夹，扩展每 30 秒校验、YouTube/Google 登录态变化后即时自动送给本软件。不用另输账号密码、"
+                  "加载一次包内「扩展」文件夹，扩展每 30 秒校验、YouTube/Google 与 B站登录态变化后即时自动送给本软件。不用另输账号密码、"
                   "不用手动导出 cookies.txt；同一浏览器只装一次，装好后「一键安装扩展」会自动置灰不可点，"
                   "绝不自动启动浏览器或重复安装，需要管理扩展请点「打开扩展管理页」。"
                   "装卸/重载全程会单独新开一个浏览器窗口完成，不改动你当前窗口的任何标签页（仍用同一配置文件，登录态不变）。"
                   "重要：Chrome / Edge 规定「加载已解压」的扩展必须保持「开发者模式」开启才会运行，"
-                  "装完不能关（关掉会停用扩展，不会卸载）；扩展权限已最小化（只取 youtube.com / google.com，"
-                  "只走本机 127.0.0.1 + 配对码），随时可在扩展页移除。",
+                  "装完不能关（关掉会停用扩展，不会卸载）；扩展权限已最小化（只取 youtube.com / google.com / bilibili.com，"
+                  "只走本机 127.0.0.1 + 配对码），随时可在扩展页移除。"
+                  "升级到 v1.2.0 扩展后需点一次「重新加载扩展」，B站登录态才会开始同步。",
               9, color=C["muted"], wraplength=820).pack(anchor="w", pady=(4, 8))
         br = tk.Frame(bc, bg=C["card"])
         br.pack(fill="x")
@@ -1990,7 +2033,7 @@ class App:
         self.bridge_state_label = label(bc, "", 9, color=C["muted"], wraplength=820)
         self.bridge_state_label.pack(anchor="w", pady=(8, 0))
         for step in (
-            "1. 在下拉框选你已登录 YouTube 的浏览器（已自动标注推荐），点「一键安装扩展」",
+            "1. 在下拉框选你已登录 YouTube / B站 的浏览器（已自动标注推荐），点「一键安装扩展」",
             "2. 会单独新开一个浏览器窗口（不干扰你当前标签页，登录态照旧），自动点「开发者模式」和「加载已解压的扩展程序」、自动填好路径，完成后自动关掉这个临时窗口",
             "3. 若临时窗口里没被自动点中：点该窗口【扩展页右上角】的「开发者模式」开关（不是 Chrome 三点菜单）→ 页面左上角「加载已解压的扩展程序」，路径已复制好，Ctrl+V 回车即可",
             "4. 扩展图标出现 ✓ 即同步成功；不想用了点「卸载扩展」→ 在打开的新窗口点一次「移除」",
@@ -2014,6 +2057,10 @@ class App:
         self.btn_test_bili_cookie = btn(test_row, "测试 B站 Cookie",
                                         lambda: self.on_test_cookie("bilibili"), primary=False)
         self.btn_test_bili_cookie.pack(side="left", padx=(8, 0))
+        btn(test_row, "打开 B站登录页",
+            lambda: self.on_open_login_page("bilibili"), primary=False).pack(side="left", padx=(8, 0))
+        btn(test_row, "打开 YouTube 登录页",
+            lambda: self.on_open_login_page("youtube"), primary=False).pack(side="left", padx=(8, 0))
         self.cookie_test_status = label(c0, "", 9, color=C["muted"], wraplength=820)
         self.cookie_test_status.pack(anchor="w", pady=(8, 0))
 
@@ -2096,9 +2143,10 @@ class App:
         if ts:
             t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
             age_min = int((time.time() - ts) // 60)
-            text = ("● 扩展已连接：%s 于 %s 同步了 %s 条 YouTube/Google 登录态（配对码 %s，"
-                    "本机端口 %s）。登录态会自动更新，抓字幕时优先使用，无需再手动导 Cookie。" %
-                    (st.get("browser") or "浏览器", t, st.get("count", 0), code,
+            bili_n = st.get("bili_count", 0)
+            text = ("● 扩展已连接：%s 于 %s 同步了 YouTube %s 条 / B站 %s 条登录态（配对码 %s，"
+                    "本机端口 %s）。登录态会自动更新，双平台统一「有 Cookie 优先」抓字幕，无需再手动导 Cookie。" %
+                    (st.get("browser") or "浏览器", t, st.get("count", 0), bili_n, code,
                      getattr(self, "bridge_port", "")))
             fg = C["ok"]
             if age_min >= 5:
@@ -2341,10 +2389,17 @@ class App:
         level, detail = auto.cookie_expiry_info("youtube")
         _lvl, badge_text, bg, fg = self._cookie_badge_style()
         self.cookie_page_badge.configure(text=badge_text, bg=bg, fg=fg)
-        if ext_ck:
+        ext_bili = auto.ext_cookie_file("bilibili")
+        if ext_ck or ext_bili:
+            parts = []
+            if ext_ck:
+                parts.append("YouTube 扩展登录态已就绪")
+            if ext_bili:
+                parts.append("B站 扩展登录态已就绪")
             extra = ("另有本地 Cookie：%s（%s）" % (name, mtime)) if ok else "还没有手动导入的本地 Cookie（不影响使用）"
             self.cookie_page_info.configure(
-                text="扩展同步登录态已就绪，抓字幕时第一优先使用；%s。扩展失败会自动接着试本地 Cookie。" % extra)
+                text="%s，双平台统一「有 Cookie 优先」抓字幕；%s。无登录态时自动接着试免 Cookie / 音频兜底。" %
+                ("、".join(parts), extra))
         elif not ok:
             self.cookie_page_info.configure(text="尚未找到有效 Cookie。请按上方方式 A 一键装扩展，或用下方备用方式导入。")
         elif level == "expired":
@@ -2359,12 +2414,14 @@ class App:
         self._update_cookie_test_buttons()
 
     def _update_cookie_test_buttons(self):
-        """两个平台的测试按钮各自按对应 Cookie 是否存在决定可用性。"""
+        """两个平台的测试按钮各自按对应 Cookie 是否存在决定可用性；自动修复期间统一禁用。"""
         if not hasattr(self, "btn_test_yt_cookie"):
             return
+        busy = bool(self._cookie_autofix)
         yt_lvl = auto.cookie_expiry_info("youtube")[0]
-        yt_ok = bool(auto.ext_cookie_file()) or yt_lvl in ("ok", "unknown")
-        bili_ok = auto.cookie_expiry_info("bilibili")[0] in ("ok", "unknown")
+        yt_ok = not busy and (bool(auto.ext_cookie_file()) or yt_lvl in ("ok", "unknown"))
+        bili_ok = not busy and (bool(auto.ext_cookie_file("bilibili")) or
+                                auto.cookie_expiry_info("bilibili")[0] in ("ok", "unknown"))
         self._set_btn_state(self.btn_test_yt_cookie, yt_ok, False)
         self._set_btn_state(self.btn_test_bili_cookie, bili_ok, False)
 
@@ -2379,25 +2436,110 @@ class App:
             fg=on_fg if enabled else "#94A3B8",
             highlightbackground=on_border if enabled else C["border"])
 
-    def on_test_cookie(self, platform="youtube"):
-        """真实请求验证对应平台 Cookie（YouTube 优先测扩展同步登录态）。"""
+    def on_test_cookie(self, platform="youtube", _auto=False):
+        """真实请求验证对应平台 Cookie；失败时自动重载扩展刷新登录态并复测一次。"""
         is_bili = (platform == "bilibili")
         name = "B站" if is_bili else "YouTube"
-        p = (auto.cookie_file("bilibili") if is_bili
+        p = ((auto.ext_cookie_file("bilibili") or auto.cookie_file("bilibili")) if is_bili
              else (auto.ext_cookie_file() or auto.cookie_file("youtube")))
         button = self.btn_test_bili_cookie if is_bili else self.btn_test_yt_cookie
         if not p:
-            self._set_cookie_status(self.cookie_test_status, False, "还没有可测试的 %s Cookie。" % name)
+            if not _auto:
+                self._set_cookie_status(
+                    self.cookie_test_status, False,
+                    "还没有可测试的 %s Cookie。不用导出 TXT：装一次上方扩展会自动同步登录态。" % name)
             return
         self._set_btn_state(button, False, False)
         self.cookie_test_status.configure(text="● 正在访问 %s 验证 Cookie..." % name, fg=C["muted"])
+        before_sync = float(bridge.status().get("last_sync") or 0)
 
         def worker():
             level, msg = (browser_mod.test_bili_cookie_live(p) if is_bili
                           else browser_mod.test_cookie_live(p))
-            self.q.put(("cookie_test", platform, level, msg))
+            self.q.put(("cookie_test", platform, level, msg, before_sync, _auto))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _cookie_fix_advice(self, platform, fresh_sync=True, installed=True):
+        """失效后的明确下一步：不用导出 TXT，给可点击/可照做的唯一动作 + 安心话。"""
+        is_bili = (platform == "bilibili")
+        name = "B站" if is_bili else "YouTube"
+        browser = (bridge.status().get("browser") or
+                   self.ext_browser_var.get().split(" ·")[0] or "浏览器")
+        if not installed:
+            head = "还没装自动同步扩展"
+            tail = "点上方「一键安装扩展」装一次"
+        elif fresh_sync:
+            head = "已自动让扩展重新同步，但%s仍未认出登录态" % name
+            tail = "请在【%s】打开 %s 登录一次，扩展会自动同步" % (browser, name)
+        else:
+            head = "自动刷新登录态未完成（扩展可能停用或未连接）"
+            tail = "请在【%s】打开 %s 登录一次，或点上方「重新加载扩展」" % (browser, name)
+        return ("%s。不用导出 TXT：%s；现在贴链接也能照常抓字幕/音频，"
+                "会自动走免 Cookie 或音频转写，不会卡住。" % (head, tail))
+
+    def _try_autofix_cookie(self, platform, before_sync):
+        """测试失败时自动刷新登录态：重载已装扩展（顺便把旧版升到支持 B站的新版），
+        等同步到达再自动复测一次，全程无需用户手动导出 TXT。"""
+        name = "B站" if platform == "bilibili" else "YouTube"
+        installed = ext_helper.installed_all()
+        hit_key = next((k for k, v in installed.items() if v.get("installed")), None)
+        sel_key = self.ext_browser_map.get(self.ext_browser_var.get())
+        if not sel_key or not installed.get(sel_key, {}).get("installed"):
+            sel_key = hit_key
+        if not sel_key:
+            self._set_cookie_status(self.cookie_test_status, False,
+                                    self._cookie_fix_advice(platform, False, installed=False))
+            self._maybe_open_login_page(platform)
+            return
+        if platform in self._cookie_autofix:
+            return
+        self._cookie_autofix[platform] = {"before_sync": before_sync, "started": time.time()}
+        self._update_cookie_test_buttons()
+        self.cookie_test_status.configure(
+            text="● %s Cookie 未通过，正在自动重新加载扩展刷新登录态（不用手动导出）..." % name,
+            fg=C["primary"])
+        self.on_reload_ext(sel_key)
+
+        def watch():
+            end = time.time() + 25
+            while time.time() < end:
+                if self._cookie_autofix.get(platform) is None:
+                    return
+                if float(bridge.status().get("last_sync") or 0) > before_sync:
+                    self.q.put(("cookie_autofix_done", platform, True))
+                    return
+                time.sleep(0.6)
+            self.q.put(("cookie_autofix_done", platform, False))
+
+        threading.Thread(target=watch, name="yb-cookie-autofix", daemon=True).start()
+
+    def _maybe_open_login_page(self, platform):
+        """B站最终仍未认出登录态时自动打开 B站登录页一次，用户只需登录，不用找导出按钮。"""
+        if platform != "bilibili" or platform in self._login_page_opened:
+            return
+        self._login_page_opened.add(platform)
+        self.on_open_login_page(platform, auto=True)
+
+    def on_open_login_page(self, platform="bilibili", auto=False):
+        """在装扩展的同一浏览器 profile 里打开登录页；登录后扩展自动同步，不用导出 TXT。"""
+        name = "B站" if platform == "bilibili" else "YouTube"
+        url = "https://www.bilibili.com/" if platform == "bilibili" else "https://www.youtube.com/"
+        key = self.ext_browser_map.get(self.ext_browser_var.get())
+        exe = browser_mod.find_browser(key) if key else None
+
+        def worker():
+            ok = ext_helper.open_login_page(key, exe, url)
+            if ok:
+                msg = (("已自动打开 %s 登录页：登录一次后扩展会自动同步，不用导出 TXT；"
+                        "现在贴链接也能照常抓字幕/音频，不会卡住。" if auto else
+                        "已打开 %s 登录页：在刚打开的窗口登录一次，扩展会自动同步，不用导出 TXT。") % name)
+                self.q.put(("cookie_note", msg, C["primary"]))
+            else:
+                self.q.put(("cookie_note", "没能自动打开 %s，请在浏览器访问 %s 登录一次，扩展会自动同步。"
+                            % (name, url), C["bad"]))
+
+        threading.Thread(target=worker, name="yb-open-login", daemon=True).start()
 
     def _set_cookie_status(self, lbl, ok, msg):
         lbl.configure(text="● " + msg, fg=C["ok"] if ok else C["bad"])
@@ -3011,12 +3153,23 @@ class App:
     def refresh_settings(self):
         cfg = load_config()
         self.proxy_var.set(cfg.get("proxy", ""))
-        try:
-            out = subprocess.check_output([PY, "-m", "yt_dlp", "--version"],
-                                          stderr=subprocess.STDOUT, timeout=10)
-            self.ytdlp_ver.configure(text=out.decode("utf-8", "replace").strip())
-        except Exception as e:
-            self.ytdlp_ver.configure(text="读取失败：" + str(e)[:80])
+        cached = _YTDLP_VER_CACHE["text"]
+        if cached and time.time() - _YTDLP_VER_CACHE["ts"] < 300:
+            self.ytdlp_ver.configure(text=cached)
+            return
+        self.ytdlp_ver.configure(text="读取中…")
+
+        def worker():
+            try:
+                out = subprocess.check_output([PY, "-m", "yt_dlp", "--version"],
+                                              stderr=subprocess.STDOUT, timeout=10)
+                text = out.decode("utf-8", "replace").strip()
+            except Exception as e:
+                text = "读取失败：" + str(e)[:80]
+            _YTDLP_VER_CACHE.update(text=text, ts=time.time())
+            self.q.put(("ytdlp_ver", text))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def save_proxy(self):
         cfg = load_config()
