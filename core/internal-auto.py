@@ -22,6 +22,8 @@ import http.cookiejar
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
 PY = sys.executable                       # 包内 python.exe，不碰系统环境
 OUT_DIR = os.path.join(BASE, "输出")
+AUDIO_OUT_DIR = os.path.join(BASE, "音频")     # 用户主动要音频时的永久保存目录
+AUDIO_EXTS = ("*.webm", "*.m4a", "*.mp3", "*.opus", "*.mp4", "*.aac", "*.flac", "*.ogg")
 COOKIE_DIR = os.path.join(BASE, "Cookie")
 RUNTIME = os.path.join(BASE, "运行环境")
 EXT_COOKIE_FILE = os.path.join(RUNTIME, "扩展同步_cookies.txt")
@@ -112,13 +114,14 @@ def file_mtime_ns(p):
         return 0
 
 
-def snapshot(out_dir=None):
-    """记录输出目录里所有 txt 的路径与纳秒级修改时间，用于精确判断本次是否新出稿。"""
+def snapshot(out_dir=None, exts=None):
+    """记录目录里目标产物的路径与纳秒级修改时间，用于精确判断本次是否新出稿/新音频。"""
     snap = {}
-    for p in glob.glob(os.path.join(out_dir or OUT_DIR, "*.txt")):
-        t = file_mtime_ns(p)
-        if t:
-            snap[p] = t
+    for ext in (exts or ("*.txt",)):
+        for p in glob.glob(os.path.join(out_dir or OUT_DIR, ext)):
+            t = file_mtime_ns(p)
+            if t:
+                snap[p] = t
     return snap
 
 
@@ -198,6 +201,7 @@ def try_engine(script, label, extra_args=None, env=None, tag=""):
     _emit_text("正在尝试：%s" % label, tag)
     _emit_text("-" * 56, tag)
     before = snapshot(out_dir)
+    before_audio = snapshot(AUDIO_OUT_DIR, AUDIO_EXTS)
     cmd = [PY, script] + list(extra_args or [])
     env = dict(env or os.environ)
     env["PYTHONIOENCODING"] = "utf-8"   # 强制子进程输出 UTF-8，与解码端一致
@@ -244,6 +248,16 @@ def try_engine(script, label, extra_args=None, env=None, tag=""):
     after = snapshot(out_dir)
     # 真正的新稿 = 本任务私有输出目录里的新增文件，或修改时间变大的文件
     new = [p for p, t in after.items() if p not in before or t > before[p]]
+    if not new:
+        # 「抓音频」/「字幕+音频」：音频直接保存在公共「音频」文件夹，
+        # 这里以新增或 mtime 变大的音频文件判定本次成功（复用旧音频也刷新 mtime）。
+        after_audio = snapshot(AUDIO_OUT_DIR, AUDIO_EXTS)
+        new_audio = [p for p, t in after_audio.items() if p not in before_audio or t > before_audio[p]]
+        if new_audio:
+            new_audio.sort(key=lambda p: file_mtime_ns(p), reverse=True)
+            if job_dir:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            return True, new_audio[0]
     if new:
         new.sort(key=lambda p: file_mtime_ns(p), reverse=True)
         src = new[0]

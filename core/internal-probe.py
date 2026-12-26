@@ -56,8 +56,11 @@ def _run(opener, proxy, timeout=TIMEOUT):
         return {"level": "ok", "reason": "出口正常", "proxy": proxy}
     low = (status + " " + reason).lower()
     if status == "LOGIN_REQUIRED" or "not a bot" in low or "机器人" in reason or "登录" in reason:
+        # YouTube 对匿名探测请求返回的「请登录确认不是机器人」是出口 IP 风控提示，
+        # 不是本软件要求用户登录；直接透传原文会让用户误以为必须重新登录。
         return {"level": "bot",
-                "reason": reason or "YouTube 判定当前出口为机器人",
+                "reason": "匿名请求被 YouTube 判机器人（仅出口风控，非登录要求；直抓/音频兜底照常运行）",
+                "detail": reason,
                 "proxy": proxy}
     return {"level": "warn",
             "reason": (status + " | " + reason).strip(" |") or "出口状态未知",

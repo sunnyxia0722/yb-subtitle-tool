@@ -17,14 +17,20 @@ import threading
 import tempfile
 import importlib.util
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # core/ 的上一级 = 包根目录
+CORE = os.path.dirname(os.path.abspath(__file__))
+BASE = os.path.dirname(CORE)                                       # core/ 的上一级 = 包根目录
+# 目录数据源：标题查询与文字稿头部写入，和桌面界面共用一份逻辑
+_spec_catalog = importlib.util.spec_from_file_location("yb_catalog", os.path.join(CORE, "internal-catalog.py"))
+catalog = importlib.util.module_from_spec(_spec_catalog)
+_spec_catalog.loader.exec_module(catalog)
 LINK_FILE = os.environ.get("YB_SCRIBE_LINK_FILE", "")
 # 并发时每个任务通过 YB_SCRIBE_JOB_ID 拿到私有输出与临时区，互不抢文件
 JOB_ID = os.environ.get("YB_SCRIBE_JOB_ID", "").strip()
 JOB_ROOT = os.path.join(BASE, "运行环境", "_tmp", "jobs", JOB_ID) if JOB_ID else None
 OUT_DIR = os.path.join(JOB_ROOT, "输出") if JOB_ROOT else os.path.join(BASE, "输出")
 TEMP_ROOT = os.path.join(JOB_ROOT, "tmp") if JOB_ROOT else os.path.join(BASE, "运行环境", "_tmp")
-AUDIO_DIR = os.path.join(TEMP_ROOT, "音频")                # 音频只是中间产物，不再单独留一个「音频」文件夹
+AUDIO_DIR = os.path.join(TEMP_ROOT, "音频")                # 任务私有临时音频区（转写完即删）
+KEEP_AUDIO_DIR = os.path.join(BASE, "音频")                # 用户主动要音频时的永久保存目录
 LOG_DIR = os.path.join(BASE, "日志")     # 只记成功：日期/平台/视频ID/完整网址，和专家那条线完全无关
 PY = sys.executable                       # 绿色版：这就是包内 python.exe，不碰系统的
 ENV_DIR = os.path.join(BASE, "runtime")
@@ -33,6 +39,7 @@ MODEL_DIR = os.path.join(BASE, "模型缓存")                 # 模型锁在包
 TMP_DIR = TEMP_ROOT                                        # 字幕中间文件区，和音频共用同一个地方
 os.makedirs(OUT_DIR, exist_ok=True)
 os.makedirs(AUDIO_DIR, exist_ok=True)
+os.makedirs(KEEP_AUDIO_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(MODEL_DIR, exist_ok=True)
 os.makedirs(TMP_DIR, exist_ok=True)
@@ -43,6 +50,7 @@ os.environ["HUGGINGFACE_HUB_CACHE"] = os.path.join(MODEL_DIR, "hub")
 # curl_cffi 底层的 libcurl 在 Windows 上读含中文路径的 CA 证书会报 curl (77)
 # "error adding trust anchors"，因此把 certifi 的证书复制到系统 TEMP 再给 SSL_CERT_FILE。
 SYS_TEMP = tempfile.gettempdir()
+os.environ["YB_SCRIBE_SYS_TEMP"] = SYS_TEMP   # 供目录模块放纯 ASCII CA 证书，避免中文路径 curl (77)
 os.environ["TMP"] = TMP_DIR
 os.environ["TEMP"] = TMP_DIR
 os.environ["TMPDIR"] = TMP_DIR
@@ -181,10 +189,10 @@ def ensure_ascii_ca_bundle():
 
 
 def get_proxy():
-    # 优先用包内「配置.json」里手填的代理；留空则维持原自动探测（不改老行为）
+    # 优先用包内「运行环境\配置.json」里手填的代理；留空则维持原自动探测（不改老行为）
     try:
         import json
-        cfg_path = os.path.join(BASE, "配置.json")
+        cfg_path = os.path.join(BASE, "运行环境", "配置.json")
         if os.path.isfile(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 custom = (json.load(f).get("proxy") or "").strip()
@@ -382,9 +390,19 @@ def safe_title(title, fallback=""):
     return s or fallback
 
 
-def fetch_title(url, common):
-    """抓字幕时用同一次 yt-dlp 请求顺带拿标题（--print），失败返回空串。
-    这里只是锦上添花：拿不到就由调用方回退到视频ID，绝不影响出稿。"""
+def fetch_title(url, common=None):
+    """拿真实视频标题：优先走轻量官方元数据接口（oEmbed / B站 view API），
+    绕开 yt-dlp 的播放器风控；最后才回退 yt-dlp --print。
+    拿不到返回空串，由调用方回退视频ID，绝不影响出稿。"""
+    common = common or []
+    # 1) 轻量接口：出口 IP 被 YouTube 判机器人 / 429 时仍能拿到标题
+    try:
+        title = catalog.lookup_title(url, proxy=get_proxy())
+        if title:
+            return title
+    except Exception:
+        pass
+    # 2) 兜底：yt-dlp --print（同一套网络参数）
     try:
         cmd = [PY, "-m", "yt_dlp"] + NET_ARGS + ["--print", "%(title)s",
                "--skip-download", "--no-warnings", "--sleep-requests", "1"]
@@ -710,14 +728,17 @@ def fmt_time(sec):
     return "%02d:%02d:%02d" % (sec // 3600, (sec % 3600) // 60, sec % 60)
 
 
-def write_success_log(url, platform, vid, n, via_asr=False):
+def write_success_log(url, platform, vid, n, via_asr=False, kind="subtitle"):
     """只在成功出稿后记一行，存到「日志」文件夹。这是工具自己的成功清单，
     与专家/分析产品无任何关系。同一视频重复抓会保留多条历史记录。"""
     try:
         when = time.strftime("%Y-%m-%d %H:%M:%S")
         plat = "YouTube" if platform == "youtube" else "B站"
-        way = "语音识别" if via_asr else "现成字幕"
-        line = "%s | %s | %s | %s句 | %s | %s\n" % (when, plat, vid, n, way, url)
+        if kind == "audio":
+            line = "%s | %s | %s | 音频 | 下载原音频 | %s\n" % (when, plat, vid, url)
+        else:
+            way = "语音识别" if via_asr else "现成字幕"
+            line = "%s | %s | %s | %s句 | %s | %s\n" % (when, plat, vid, n, way, url)
         fp = os.path.join(LOG_DIR, "成功记录.txt")
         with open(fp, "a", encoding="utf-8") as f:
             f.write(line)
@@ -725,14 +746,37 @@ def write_success_log(url, platform, vid, n, via_asr=False):
         pass  # 日志失败绝不影响主流程出稿
 
 
-def download_audio(url, common, stem):
-    """下载原始音频流（bestaudio，免 ffmpeg）到临时区，与文字稿同名。
-    返回 (路径, yt-dlp完整输出)：路径 None=失败，输出用于失败时诊断具体原因。音频用完即删。"""
+def find_kept_audio(stem, dest_dir=None):
+    """永久音频区是否已有同 stem 音频（排除下载碎片），有则直接复用不重复下。"""
+    d = dest_dir or KEEP_AUDIO_DIR
+    files = [p for p in glob.glob(os.path.join(d, stem + ".*"))
+             if not p.endswith((".part", ".ytdl"))]
+    return files[0] if files else None
+
+
+def publish_audio(audio_path, dest_dir=None):
+    """把临时区音频保存到永久「音频」文件夹；返回保存后的路径。"""
+    if not audio_path or not os.path.isfile(audio_path):
+        return None
+    d = dest_dir or KEEP_AUDIO_DIR
+    os.makedirs(d, exist_ok=True)
+    final = os.path.join(d, os.path.basename(audio_path))
+    # 用复制而非移动：转写还要读临时区这份，转写完由 remove_audio 统一清理
+    shutil.copy2(audio_path, final)
+    return final
+
+
+def download_audio(url, common, stem, dest_dir=None):
+    """下载原始音频流（bestaudio，免 ffmpeg），与文字稿同名。
+    dest_dir 默认临时区（转写完即删）；用户主动要音频时传 KEEP_AUDIO_DIR 永久保存。
+    返回 (路径, yt-dlp完整输出)：路径 None=失败，输出用于失败时诊断具体原因。"""
+    dest = dest_dir or AUDIO_DIR
+    os.makedirs(dest, exist_ok=True)
     cmd = [PY, "-m", "yt_dlp"] + NET_ARGS + ["-f", "bestaudio/best"] + common
     jsa = js_runtime_arg()
     if jsa:
         cmd += ["--js-runtimes", jsa]
-    cmd += ["--sleep-requests", "2", "-o", os.path.join(AUDIO_DIR, stem + ".%(ext)s"), url]
+    cmd += ["--sleep-requests", "2", "-o", os.path.join(dest, stem + ".%(ext)s"), url]
     # 实时进度条 + 失败诊断两者都要：边读边把 yt-dlp 的原始字节原样转发到屏幕
     #（中文不乱码、进度条照常刷新），同时累积输出——失败时要靠它判断"会员专属/私密/地区限制"
     # 等具体原因，不能再只说一句笼统的"音频下载失败"。
@@ -757,11 +801,11 @@ def download_audio(url, common, stem):
     finally:
         proc.wait()
     full_out = b"".join(chunks).decode("utf-8", "ignore")
-    files = [p for p in glob.glob(os.path.join(AUDIO_DIR, stem + ".*"))
+    files = [p for p in glob.glob(os.path.join(dest, stem + ".*"))
              if not p.endswith((".part", ".ytdl"))]
     if not files:
         # 下载失败：清掉可能残留的 .part，不留半个文件
-        for p in glob.glob(os.path.join(AUDIO_DIR, stem + ".*")):
+        for p in glob.glob(os.path.join(dest, stem + ".*")):
             try:
                 os.remove(p)
             except Exception:
@@ -1051,11 +1095,15 @@ def main():
     print("       字幕提取工具  YouTube / B站")
     print("=" * 56)
     # 运行模式（由总控 internal-auto.py 传入；单独双击时无参数=原行为，完全向后兼容）
-    #   --no-asr   方案2：只抓字幕，抓不到就干净返回，绝不下载音频
-    #   --asr-only 方案3：跳过抓字幕，直接下载音频做语音识别
+    #   --no-asr     方案2：只抓字幕，抓不到就干净返回，绝不下载音频
+    #   --asr-only   方案3：跳过抓字幕，直接下载音频做语音识别
+    #   --audio-only 模式「抓音频」：只下载原音频到「音频」文件夹，不转写、不出 TXT
+    #   --keep-audio 模式「字幕+音频」：保留下载到的音频（兜底时直接复用，不重复下）
     args = set(sys.argv[1:])
     no_asr = "--no-asr" in args
     asr_only = "--asr-only" in args
+    audio_only = "--audio-only" in args
+    keep_audio = "--keep-audio" in args
     if importlib_missing():
         return
 
@@ -1112,11 +1160,11 @@ def main():
             print("[预检] Cookie：未配置「Cookie」。")
             print("       B站字幕大多需要登录，建议先按使用说明配 Cookie，否则大概率抓不到。")
 
-    if not asr_only:
+    if not asr_only and not audio_only:
         print("\n【抓字幕】...")
     last_out = ""
-    if asr_only:
-        # 方案3：用户直接选了音频通道，跳过字幕抓取，last_out 留空即可（后面强制走音频）。
+    if asr_only or audio_only:
+        # 用户直接选了音频通道，跳过字幕抓取，last_out 留空即可（后面强制走音频）。
         subs = []
     else:
         # 指纹轮换：默认身份被拦就换下一个客户端指纹，而不是干等 20 秒（干等会加重机器人标记）。
@@ -1156,6 +1204,30 @@ def main():
     txt_path = os.path.join(OUT_DIR, out_name)
     n = None
     audio_saved = None
+    kept_audio = None
+
+    if audio_only:
+        # 「抓音频」模式：只下载原音频到包内「音频」文件夹，不转写、不生成 TXT。
+        existing = find_kept_audio(stem)
+        if existing:
+            kept_audio = existing
+            os.utime(existing, None)   # 刷新时间，让总控识别为本次结果
+            print("\n音频已存在，直接复用：%s" % kept_audio)
+        else:
+            kept_audio, audio_out = download_audio(url, common, stem, KEEP_AUDIO_DIR)
+            if not kept_audio:
+                print("\n[音频下载失败] " + diagnose_audio(audio_out, platform))
+                clean_tmp()
+                return
+        size_mb = os.path.getsize(kept_audio) / 1048576.0
+        print("\n音频已保存：%s（%.1f MB）" % (kept_audio, size_mb))
+        write_success_log(url, platform, safe, None, kind="audio")
+        print("\n" + "=" * 56)
+        print("完成！音频已保存在包内「音频」文件夹")
+        print("音频：", kept_audio)
+        print("=" * 56)
+        clean_tmp()
+        return
 
     if not subs:
         if no_asr:
@@ -1181,8 +1253,12 @@ def main():
             if audio:
                 audio_saved = audio
                 print("音频已下载到临时区（%.1f MB），开始识别..." % (os.path.getsize(audio) / 1048576.0))
+                if keep_audio:
+                    # 「字幕+音频」：兜底时下载的这份直接留下，不重复下载第二次
+                    kept_audio = publish_audio(audio)
+                    print("音频已保存到包内「音频」文件夹：%s" % kept_audio)
                 n = transcribe_audio(audio, txt_path, url)
-                # 音频只是中间产物，无论识别成功与否都立即彻底删除，不保留、不占空间。
+                # 音频只是中间产物，无论识别成功与否都立即彻底删除临时副本。
                 remove_audio(audio)
                 print("临时音频已自动清理，不占电脑空间。")
                 if n is None:
@@ -1200,17 +1276,35 @@ def main():
         subs.sort(key=lambda p: (0 if "zh" in os.path.basename(p).lower() else 1))
         n = srt_to_txt(subs[0], txt_path, url)
 
+    if keep_audio and not kept_audio:
+        # 「字幕+音频」且字幕走了快路径：单独补下音频并保留，不影响字幕成功
+        existing = find_kept_audio(stem)
+        if existing:
+            kept_audio = existing
+            os.utime(existing, None)
+            print("\n音频已存在，直接复用：%s" % kept_audio)
+        else:
+            kept_audio, audio_out = download_audio(url, common, stem, KEEP_AUDIO_DIR)
+            if kept_audio:
+                print("\n音频已保存：%s（%.1f MB）" %
+                      (kept_audio, os.path.getsize(kept_audio) / 1048576.0))
+            else:
+                print("\n[音频下载失败] " + diagnose_audio(audio_out, platform))
+                print("（文字稿已成功，音频可稍后单独点「抓音频」补下。）")
+
     clean_tmp()
+    # 真实标题写进文字稿首行，目录页优先读它（文件名万一退回视频ID也不影响显示）
+    if title:
+        try:
+            catalog.add_title_header(txt_path, title)
+        except Exception:
+            pass
     write_success_log(url, platform, safe, n, via_asr=bool(audio_saved))
     print("\n" + "=" * 56)
     print("完成！共 %d 句" % n)
     print("文字稿：", txt_path)
     print("=" * 56)
-    if os.environ.get("YB_SCRIBE_NO_OPEN") != "1":
-        try:
-            os.startfile(OUT_DIR)
-        except Exception:
-            pass
+    # 不再自动弹「输出」文件夹：成稿与历史都在桌面「字幕目录」里，不用再进文件夹找
 
 
 if __name__ == "__main__":

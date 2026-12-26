@@ -15,14 +15,14 @@ import threading
 import subprocess
 import webbrowser
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, font as tkfont
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE = os.path.dirname(os.path.abspath(__file__))
 PY = sys.executable
 OUT_DIR = os.path.join(BASE, "输出")
 COOKIE_DIR = os.path.join(BASE, "Cookie")
-CONFIG_FILE = os.path.join(BASE, "配置.json")
+CONFIG_FILE = os.path.join(BASE, "运行环境", "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
 
@@ -52,6 +52,11 @@ _spec_ext = importlib.util.spec_from_file_location("yb_ext_helper", os.path.join
 ext_helper = importlib.util.module_from_spec(_spec_ext)
 _spec_ext.loader.exec_module(ext_helper)
 
+# 字幕目录：扫描输出文件夹、解析来源链接、回收站删除（纯标准库）
+_spec_catalog = importlib.util.spec_from_file_location("yb_catalog", os.path.join(CORE, "internal-catalog.py"))
+catalog = importlib.util.module_from_spec(_spec_catalog)
+_spec_catalog.loader.exec_module(catalog)
+
 # 外部歌词对齐入口（集中配置，失效时改一行）
 LYRIC_LINKS = [
     ("Lyrics Aligner", "主推 · 有 GitHub 源 · 浏览器本地跑不上传 · 需代理",
@@ -77,6 +82,17 @@ FONT = "Microsoft YaHei UI"
 
 
 def load_config():
+    # 老版配置在包根目录，自动迁到「运行环境/」一次，保持根目录只有启动与说明
+    legacy = os.path.join(BASE, "配置.json")
+    if os.path.isfile(legacy):
+        try:
+            os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+            if os.path.isfile(CONFIG_FILE):
+                os.remove(legacy)
+            else:
+                os.replace(legacy, CONFIG_FILE)
+        except Exception:
+            pass
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -102,6 +118,33 @@ def open_folder(path):
 
 def open_text_file(path):
     """用系统默认程序打开文字稿（一般是记事本）。"""
+    try:
+        os.startfile(path)
+    except Exception:
+        pass
+
+
+AUDIO_EXTS = (".webm", ".m4a", ".mp3", ".opus", ".mp4", ".aac", ".flac", ".ogg")
+
+
+def is_audio_file(path):
+    return bool(path) and os.path.splitext(str(path))[1].lower() in AUDIO_EXTS
+
+
+def reveal_in_explorer(path):
+    """在资源管理器中打开所在文件夹并选中该文件。"""
+    if not path or not os.path.isfile(path):
+        return
+    try:
+        subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+    except Exception:
+        open_folder(os.path.dirname(path))
+
+
+def play_audio_file(path):
+    """用系统默认播放器打开音频。"""
+    if not path or not os.path.isfile(path):
+        return
     try:
         os.startfile(path)
     except Exception:
@@ -182,12 +225,45 @@ def btn(master, text, cmd, primary=True, state="normal", small=False):
         font=(FONT, 8 if small else 10, "bold" if primary else "normal"),
         bg=C["primary"] if primary else "#FFFFFF",
         fg="#FFFFFF" if primary else C["text"],
-        activebackground=C["primary_hover"] if primary else "#EFF6FF",
-        activeforeground="#FFFFFF" if primary else C["primary"],
+        activebackground=C["primary_hover"] if primary else C["primary"],
+        activeforeground="#FFFFFF",
         relief="flat", bd=0, cursor="hand2",
         padx=6 if small else 16, pady=3 if small else 8,
         highlightthickness=1, highlightbackground=C["border"] if not primary else C["primary"],
     )
+
+
+def fit_two_lines(text, width_px, font_obj):
+    """按可用像素宽度把长文件名压到最多两行，第二行放不下时末尾加 ...。
+
+    优先级：操作按钮 > 标题，所以窗口变窄时只缩标题，绝不挤压按钮。
+    """
+    text = str(text or "")
+    if width_px < 40:
+        return ""
+    f = tkfont.Font(font=font_obj)
+    if f.measure(text) <= width_px:
+        return text
+    lines, cur = [], ""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if f.measure(cur + ch) <= width_px:
+            cur += ch
+            i += 1
+        elif not lines:
+            lines.append(cur)
+            cur = ""
+        else:
+            break
+    if i == len(text):
+        lines.append(cur)
+        return "\n".join(lines)
+    base = cur
+    while base and f.measure(base + "...") > width_px:
+        base = base[:-1]
+    lines.append(base + "...")
+    return "\n".join(lines)
 
 
 def label(master, text, size=10, bold=False, color=None, **kw):
@@ -256,6 +332,8 @@ class App:
         self.cookie_gate = False      # 因缺 YouTube Cookie 暂停整队
         self.guide_shown = False      # 本次 gate 已自动弹过引导窗，避免重复打扰
         self.guide_win = None         # 当前打开的 Cookie 引导窗
+        self._title_fix_tried = set() # 目录后台补全标题时已试过的来源链接，避免重复请求
+        self._title_fix_running = False
         # 方式 A 扩展可选浏览器：Chromium 系全支持，已登录 YouTube 的排最前并默认选中
         self.window_browsers = browser_mod.detect_window_browsers()
         ext_items = [x for x in self.window_browsers if x[3] == "chromium"]
@@ -272,6 +350,7 @@ class App:
         self.btn_reload_ext = None
         self._elapsed_labels = {}       # task_id -> 任务行耗时标签（原地刷新，不重建按钮）
         self.mode = "idle"
+        self.output_mode = "subtitle"   # subtitle / audio / both（三选一分段）
         self.current_page = "抓字幕"
         self.last_result = None
         self.pages = {}
@@ -286,7 +365,7 @@ class App:
         self._build_shell()
         self._build_page_grab()
         self._build_page_cookie()
-        self._build_page_history()
+        self._build_page_catalog()
         self._build_page_lyrics()
         self._build_page_settings()
         self.show_page("抓字幕")
@@ -335,7 +414,7 @@ class App:
 
         self.nav = {}
         for key, icon in (("抓字幕", "●  一键抓字幕"), ("Cookie", "●  Cookie 设置"),
-                          ("历史输出", "●  历史输出"), ("歌词对齐", "●  歌词时间轴对齐"),
+                          ("字幕目录", "●  字幕目录"), ("歌词对齐", "●  歌词时间轴对齐"),
                           ("设置", "●  设置")):
             f = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=42)
             f.pack(fill="x", padx=12, pady=2)
@@ -367,8 +446,9 @@ class App:
             self._sync_mode_from_state()
         elif key == "Cookie":
             self.refresh_cookie_page()
-        elif key == "历史输出":
-            self.refresh_history()
+        elif key == "字幕目录":
+            self.refresh_catalog()
+            self._auto_fix_catalog_titles()
         elif key == "设置":
             self.refresh_settings()
 
@@ -382,11 +462,10 @@ class App:
         p = scrollable(self._page("抓字幕"))
         head = tk.Frame(p, bg=C["bg"])
         head.pack(fill="x")
-        tk.Label(head, text="一键抓字幕 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(head, text="一行一个链接，最多同时排 10 个；最多 2 条并行，跑完自动补位，运行中也能继续追加。"
-                            "推荐先在「Cookie 设置」加载一次包内扩展，直接复用日常浏览器已登录的 YouTube，免小窗重登；"
-                            "装好后输入链接即优先用扩展登录态直抓，依次自动尝试「扩展登录态 → 本地 Cookie → 免 Cookie → 音频转写」，全程不弹浏览器小窗口，结果永久保存在包内「输出」。",
-                 font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
+        tk.Label(head, text="抓字幕 / 抓音频 · 批量队列", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(head, text="先选要什么（抓字幕 / 抓音频 / 字幕+音频），再粘贴一行一个链接点「开始队列」；最多排 10 个、2 条并行，运行中贴新链接再点它就能追加。\n"
+                            "抓字幕按「扩展登录态 → 本地 Cookie → 免 Cookie → 音频转写」自动降级（出口受限时跳过前两步直奔音频）；音频保存在包内「音频」，文字稿进「字幕目录」。",
+                 font=(FONT, 9), bg=C["bg"], fg=C["muted"], justify="left").pack(anchor="w", pady=(4, 12))
 
         # 卡片 1：批量输入 + 操作
         card = Card(p)
@@ -421,28 +500,28 @@ class App:
                                     bg=C["card"], fg=C["muted"], anchor="e")
         self.probe_label.pack(side="right")
 
-        # 扩展同步状态提示（不再提供任何浏览器验证小窗口）
-        self.browser_hint = label(inner, "", 9, color=C["muted"])
-        self.browser_hint.pack(anchor="w", pady=(4, 0))
-        self._sync_ext_hint()
+        # 三选一分段：决定本批链接要什么产物；单选、等宽，选中态蓝底白字
+        mode_row = tk.Frame(inner, bg=C["card"])
+        mode_row.pack(fill="x", pady=(10, 0))
+        label(mode_row, "抓取内容", 10, True).pack(side="left", padx=(0, 10))
+        self.mode_buttons = {}
+        for key, text in (("subtitle", "抓字幕"), ("audio", "抓音频"), ("both", "字幕+音频")):
+            b = btn(mode_row, text, lambda k=key: self.set_output_mode(k),
+                    primary=False, small=True)
+            b.configure(width=12)
+            b.pack(side="left", padx=(0, 6))
+            self.mode_buttons[key] = b
+        self.set_output_mode("subtitle")
 
         self.action_row = tk.Frame(inner, bg=C["card"])
         self.action_row.pack(fill="x", pady=(12, 0))
-        main_actions = tk.Frame(self.action_row, bg=C["card"])
-        main_actions.pack(side="left")
-        aux_actions = tk.Frame(self.action_row, bg=C["card"])
-        aux_actions.pack(side="right")
-        self.btn_start = btn(main_actions, "开始队列", self.on_start)
-        self.btn_guide = btn(main_actions, "打开 Cookie 引导", self._show_cookie_guide)
-        self.btn_cookie_goto = btn(main_actions, "Cookie 设置",
+        self.btn_start = btn(self.action_row, "开始队列", self.on_start)
+        self.btn_cookie_goto = btn(self.action_row, "去 Cookie 设置",
                                    lambda: self.show_page("Cookie"), primary=False)
-        self.btn_pause = btn(main_actions, "暂停", self.on_pause, primary=False)
-        self.btn_resume = btn(main_actions, "继续", self.on_resume)
-        self.btn_stop = btn(main_actions, "停止", self.on_stop, primary=False)
+        self.btn_pause = btn(self.action_row, "暂停", self.on_pause, primary=False)
+        self.btn_resume = btn(self.action_row, "继续", self.on_resume)
+        self.btn_stop = btn(self.action_row, "停止", self.on_stop, primary=False)
         self.btn_stop.configure(fg=C["bad"], highlightbackground=C["bad"])
-        btn(aux_actions, "清空输入", lambda: self.link_input.delete("1.0", "end"),
-            primary=False).pack(side="right")
-        btn(aux_actions, "加入队列", self.on_add_links, primary=False).pack(side="right", padx=(8, 0))
 
         # 卡片 2：任务队列
         qcard = Card(p)
@@ -464,7 +543,8 @@ class App:
         # 固定高度滚动列表：每行含序号/平台/链接/状态/结果或原因/操作
         lf = tk.Frame(qinner, bg="#F8FAFC", highlightthickness=1, highlightbackground=C["border"])
         lf.pack(fill="x", pady=(10, 0))
-        canvas = tk.Canvas(lf, height=150, bg="#F8FAFC", highlightthickness=0, bd=0)
+        canvas = tk.Canvas(lf, height=110, bg="#F8FAFC", highlightthickness=0, bd=0)
+        self.queue_canvas = canvas
         qsb = tk.Scrollbar(lf, command=canvas.yview, width=10)
         canvas.configure(yscrollcommand=qsb.set)
         qsb.pack(side="right", fill="y")
@@ -475,7 +555,7 @@ class App:
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
         self._refresh_queue_view()
 
-        # 卡片 3：本次结果（抓完不自动弹窗，随时在这里打开 / 复制 / 定位）
+        # 卡片 3：本次结果（精简展示，详情与历史都在「字幕目录」）
         self.result_card = Card(p)
         self.result_card.pack_card(fill="x", pady=(0, 12))
         self.result_card.cv.pack_forget()   # 有结果时再显示
@@ -483,12 +563,22 @@ class App:
         rinner.pack(fill="x")
         rtop = tk.Frame(rinner, bg=C["card"])
         rtop.pack(fill="x")
-        label(rtop, "本次文字稿", 10, True, C["primary"]).pack(side="left")
-        btn(rtop, "查看文字稿", self.open_last_result, primary=False, small=True).pack(side="right")
-        btn(rtop, "复制全文", self.copy_last_result, primary=False, small=True).pack(side="right", padx=(0, 6))
-        btn(rtop, "打开输出文件夹", lambda: open_folder(OUT_DIR), primary=False, small=True).pack(side="right", padx=(0, 6))
-        self.result_path_var = tk.StringVar()
-        tk.Label(rinner, textvariable=self.result_path_var, font=(FONT, 9),
+        self.result_title = label(rtop, "本次结果", 10, True, C["primary"])
+        self.result_title.pack(side="left")
+        self.result_copy_tip = tk.Label(rtop, text="", font=(FONT, 9, "bold"),
+                                        bg=C["card"], fg=C["ok"])
+        self.result_copy_tip.pack(side="left", padx=10)
+        self.btn_result_locate = btn(rtop, "在目录中查看", self.locate_last_result, primary=False, small=True)
+        self.btn_result_open = btn(rtop, "查看文字稿", self.open_last_result, primary=False, small=True)
+        self.btn_result_copy_text = btn(rtop, "复制全文", self.copy_last_result, primary=False, small=True)
+        self.btn_result_copy_file = btn(rtop, "复制文件", self.copy_last_file, primary=False, small=True)
+        # side="right" 后打包的更靠左：视觉顺序统一为「复制文件 → 复制全文 → …」
+        self.btn_result_locate.pack(side="right")
+        self.btn_result_open.pack(side="right", padx=(0, 6))
+        self.btn_result_copy_text.pack(side="right", padx=(0, 6))
+        self.btn_result_copy_file.pack(side="right", padx=(0, 6))
+        self.result_info_var = tk.StringVar()
+        tk.Label(rinner, textvariable=self.result_info_var, font=(FONT, 9),
                  bg=C["card"], fg=C["muted"], anchor="w", justify="left",
                  wraplength=780).pack(anchor="w", pady=(8, 0))
 
@@ -550,21 +640,23 @@ class App:
             return 0
         active = sum(1 for t in self.tasks if t["status"] in ("waiting", "running"))
         room = max(0, QUEUE_LIMIT - active)
-        seen = {t["url"] for t in self.tasks if t["status"] in ("waiting", "running")}
+        want = self.output_mode
+        seen = {(t["url"], t.get("want", "subtitle"))
+                for t in self.tasks if t["status"] in ("waiting", "running")}
         accepted, invalid = [], []
         for u in urls:
             plat = auto.platform_of(u)
             if not plat:
                 invalid.append(u)
                 continue
-            if u in seen:
+            if (u, want) in seen:
                 continue
             if len(accepted) >= room:
                 break
             accepted.append((u, plat))
-            seen.add(u)
+            seen.add((u, want))
         for u, plat in accepted:
-            self.tasks.append({"id": self._next_id(), "url": u, "plat": plat,
+            self.tasks.append({"id": self._next_id(), "url": u, "plat": plat, "want": want,
                                "status": "waiting", "result": None, "error": "",
                                "started_at": None, "elapsed": None, "success_via": ""})
         if clear:
@@ -584,9 +676,6 @@ class App:
             self._schedule_queue()   # 运行中追加链接时，有空位立即补位
         return len(accepted)
 
-    def on_add_links(self):
-        self.add_links_from_text(self.link_input.get("1.0", "end"))
-
     @staticmethod
     def _ip_block_reason(out):
         """识别出口 IP 级风控/限流信号；命中后更弱的 Cookie 路线不可能绕过，直接音频兜底。"""
@@ -603,19 +692,23 @@ class App:
     def _success_method(label_text):
         """把成功的方案标题转成用户一眼能懂的方式名称。"""
         t = label_text or ""
+        if "下载原音频" in t or "下载并保留音频" in t:
+            return "音频下载（保留原文件）"
         if "扩展登录态" in t:
-            return "扩展登录态直抓"
-        if "B站 Cookie" in t or "带 B站" in t:
-            return "B站 Cookie 直抓"
-        if "本地 Cookie" in t:
-            return "本地 Cookie 直抓"
-        if "免 Cookie" in t:
-            return "免 Cookie 直取"
-        if "免登录" in t:
-            return "B站免登录直取"
-        if "音频" in t or "语音识别" in t:
-            return "音频转写兜底"
-        return t.split("：", 1)[-1][:24] or "自动降级"
+            way = "扩展登录态直抓"
+        elif "B站 Cookie" in t or "带 B站" in t:
+            way = "B站 Cookie 直抓"
+        elif "本地 Cookie" in t:
+            way = "本地 Cookie 直抓"
+        elif "免 Cookie" in t:
+            way = "免 Cookie 直取"
+        elif "免登录" in t:
+            way = "B站免登录直取"
+        elif "音频" in t or "语音识别" in t:
+            way = "音频转写兜底"
+        else:
+            way = t.split("：", 1)[-1][:24] or "自动降级"
+        return way + "（含音频）" if "保留音频" in t else way
 
     @staticmethod
     def _fmt_elapsed(sec):
@@ -670,6 +763,9 @@ class App:
                 self._build_task_row(idx, t, waiting_ids)
 
         busy = (self.running or self.queue_running)
+        # 队列高度随条目自适应：1 条不留大片空白，多条也能滚动查看
+        if hasattr(self, "queue_canvas"):
+            self.queue_canvas.configure(height=min(320, max(84, 56 * len(self.tasks))))
         self.queue_stats.configure(
             text="共 %d 条 · 等待 %d · 成功 %d · 失败 %d · 进行中 %d/%d · 待处理 %d/%d" %
                  (len(self.tasks), waiting, done, failed, running_now, MAX_PARALLEL,
@@ -679,40 +775,47 @@ class App:
 
     def _build_task_row(self, idx, t, waiting_ids):
         detail = os.path.basename(t["result"]) if t["result"] else (t["error"] or "")
-        row = tk.Frame(self.queue_rows, bg="#FFFFFF" if idx % 2 else "#F8FAFC",
-                       height=46 if detail else 32)
+        row = tk.Frame(self.queue_rows, bg="#FFFFFF" if idx % 2 else "#F8FAFC", padx=6, pady=5)
         row.pack(fill="x", padx=4, pady=2)
-        row.pack_propagate(False)
         bg = row.cget("bg")
-        tk.Label(row, text="%02d" % idx, font=("Consolas", 9), bg=bg, fg=C["muted"], width=3).pack(side="left")
+        top = tk.Frame(row, bg=bg)
+        top.pack(fill="x")
+        tk.Label(top, text="%02d" % idx, font=("Consolas", 9), bg=bg, fg=C["muted"], width=3).pack(side="left")
         pname = "YT" if t["plat"] == "youtube" else ("B站" if t["plat"] == "bilibili" else "?")
-        tk.Label(row, text=pname, font=(FONT, 8, "bold"), bg=bg,
+        tk.Label(top, text=pname, font=(FONT, 8, "bold"), bg=bg,
                  fg=C["bad"] if pname == "YT" else C["primary"], width=3).pack(side="left", padx=(0, 6))
-        info = tk.Frame(row, bg=bg)
-        info.pack(side="left", fill="x", expand=True)
-        tk.Label(info, text=self._short_url(t["url"]), font=(FONT, 9), bg=bg,
-                 fg=C["text"], anchor="w").pack(anchor="w")
-        if detail:
-            tk.Label(info, text=detail[:110], font=(FONT, 8), bg=bg,
-                     fg=C["ok"] if t["status"] == "done" else C["bad"],
-                     anchor="w").pack(anchor="w")
+        want = t.get("want", "subtitle")
+        if want != "subtitle":
+            want_txt = "音频" if want == "audio" else "字幕+音频"
+            tk.Label(top, text=want_txt, font=(FONT, 8, "bold"), bg=C["primary"], fg="#FFFFFF",
+                     padx=5, pady=1).pack(side="left", padx=(0, 6))
+        tk.Label(top, text=self._short_url(t["url"]), font=(FONT, 9), bg=bg,
+                 fg=C["text"], anchor="w").pack(side="left", fill="x", expand=True)
         bgc, fgc = self._status_colors(t["status"])
-        st_lbl = tk.Label(row, text=self._status_text(t["status"]), font=(FONT, 8, "bold"),
+        st_lbl = tk.Label(top, text=self._status_text(t["status"]), font=(FONT, 8, "bold"),
                           bg=bgc, fg=fgc, padx=7, pady=2, width=7)
         if t["status"] == "running":
             st_lbl.configure(cursor="hand2")
             st_lbl.bind("<Button-1>", lambda _e: self.on_pause())
         st_lbl.pack(side="left", padx=(4, 6))
 
-        ops = tk.Frame(row, bg=bg)
-        ops.pack(side="right", padx=(0, 6))
-        if t["status"] == "done" and t.get("success_via"):
-            tk.Label(ops, text="成功方式：" + t["success_via"], font=(FONT, 8),
-                     bg=bg, fg=C["ok"], anchor="w").pack(side="left", padx=(0, 10))
-        el_lbl = tk.Label(ops, text=self._elapsed_text(t), font=(FONT, 8),
-                          bg=bg, fg=C["muted"], anchor="w")
-        el_lbl.pack(side="left", padx=(0, 8))
-        self._elapsed_labels[t["id"]] = el_lbl
+        ops = tk.Frame(top, bg=bg)
+        ops.pack(side="right", padx=(0, 4))
+        # 第二行：结果文件名 / 失败原因 + 成功方式 + 耗时，整行宽度可用，不再被右侧按钮挤掉
+        if detail or t["status"] in ("running", "done"):
+            sub = tk.Frame(row, bg=bg)
+            sub.pack(fill="x", padx=(24, 0), pady=(3, 0))
+            if detail:
+                tk.Label(sub, text=detail[:140], font=(FONT, 8), bg=bg,
+                         fg=C["ok"] if t["status"] == "done" else C["bad"],
+                         anchor="w").pack(side="left")
+            if t["status"] == "done" and t.get("success_via"):
+                tk.Label(sub, text="成功方式：" + t["success_via"], font=(FONT, 8),
+                         bg=bg, fg=C["ok"], anchor="w").pack(side="left", padx=(12, 0))
+            el_lbl = tk.Label(sub, text=self._elapsed_text(t), font=(FONT, 8),
+                              bg=bg, fg=C["muted"], anchor="e")
+            el_lbl.pack(side="right")
+            self._elapsed_labels[t["id"]] = el_lbl
         st = t["status"]
         if st == "waiting":
             pos = waiting_ids.index(t["id"])
@@ -723,7 +826,11 @@ class App:
             btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
                 primary=False, small=True).pack(side="left", padx=1)
         elif st == "done" and t["result"]:
-            btn(ops, "查看", lambda p=t["result"]: self.open_reader(p),
+            btn(ops, "复制文件", lambda p=t["result"]: self._copy_files([p], self._result_copy_tip),
+                primary=False, small=True).pack(side="left", padx=1)
+            btn(ops, "目录", lambda p=t["result"]: self._locate_result(p),
+                primary=False, small=True).pack(side="left", padx=1)
+            btn(ops, "查看", lambda p=t["result"]: self._open_result(p),
                 primary=False, small=True).pack(side="left", padx=1)
             btn(ops, "移除", lambda tid=t["id"]: self.remove_task(tid),
                 primary=False, small=True).pack(side="left", padx=1)
@@ -837,7 +944,7 @@ class App:
         if level == "ok":
             text, color = "● 出口自检：正常", C["ok"]
         elif level == "bot":
-            text, color = "● 出口自检：匿名请求被判机器人 · 仍先试扩展登录态直抓", C["warn"]
+            text, color = "● 出口自检：匿名出口被判机器人 · 软件无需登录，自动降级出稿", C["warn"]
         else:
             text, color = "● 出口自检：%s" % reason[:28], C["warn"]
         self.probe_label.configure(text=text, fg=color)
@@ -875,55 +982,63 @@ class App:
         else:
             self.push_log("[出口对比] 结论：以上为两条出口的实时判定，可据此选择是否换节点。\n")
 
-    # ---------- 扩展同步提示 ----------
-    def _sync_ext_hint(self):
-        """登录态统一走方式 A 扩展同步；不再提供任何浏览器验证小窗口。"""
-        if not hasattr(self, "browser_hint"):
-            return
-        st = bridge.status()
-        if st.get("last_sync") and auto.ext_cookie_file():
-            text = "● 已通过扩展复用你日常 %s 的登录态，输入链接将第一优先用扩展直抓。" % (
-                st.get("browser") or "浏览器")
-        else:
-            text = "● 到「Cookie 设置」一键装一次扩展，即可复用日常浏览器已登录的 YouTube 登录态（不用另输密码）。"
-        self.browser_hint.configure(text=text)
-
     # ---------- 队列调度（最多 2 条并行，补位式） ----------
     def _steps_for(self, task):
-        """按用户设定的优先级自动降级，全程不弹黑窗口、不弹浏览器小窗口、不让用户选：
-        YouTube：扩展登录态直抓 → 本地 Cookie 直抓 → 免 Cookie 直取 → 自动下载音频转写；
-        匿名出口自检只作状态提示，绝不跳过带登录态的直抓（扩展登录态可能通过而匿名请求被拦）；
-        B站：免 Cookie 直取 → 有 Cookie 直抓 → 自动下载音频转写。
+        """按「抓取内容」三选一分派，全程不弹黑窗口、不让用户选方案：
+        subtitle：字幕快路径自动降级，兜底音频转写完即删；
+        audio：只下载原音频到「音频」文件夹，不转写、不出 TXT；
+        both：字幕照常快路径，另保留音频（若走到音频兜底则直接复用那份，不重复下载）。
         每个步骤返回 (标题, 引擎, 参数, 该步骤专用环境变量)，互不污染来源。
         """
+        want = task.get("want", "subtitle")
         ext_ck = auto.ext_cookie_file()
         local_ck = auto.cookie_file("youtube")
-        yt_asr_step = ("自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"],
-                       {"YB_SCRIBE_COOKIE_FILE": ext_ck or local_ck or ""})
+        yt_ck_env = {"YB_SCRIBE_COOKIE_FILE": ext_ck or local_ck or ""}
+        audio_only_step = ("下载原音频（保存到「音频」）", auto.ENGINE_A, ["--audio-only"], yt_ck_env)
+        # 「字幕+音频」在直抓字幕步骤带 --keep-audio：抓到字幕就顺手补下音频；
+        # 兜底转写步骤带 --keep-audio：直接把转写用的那份音频留下，不重复下第二次。
+        extra = ["--keep-audio"] if want == "both" else []
+        yt_asr_step = ("自动下载音频并本地转写" + ("（保留音频）" if want == "both" else ""),
+                       auto.ENGINE_A, ["--asr-only"] + extra, yt_ck_env)
+        if want == "audio":
+            return [audio_only_step]
         mode = self.retry_modes.pop(task["id"], None)
         if mode == "asr":
-            return [("音频转写（本地语音识别）", yt_asr_step[1], yt_asr_step[2], yt_asr_step[3])]
+            if want == "both":
+                return [("音频转写并保留音频（本地语音识别）", auto.ENGINE_A,
+                         ["--asr-only", "--keep-audio"], yt_ck_env)]
+            return [("音频转写（本地语音识别）", auto.ENGINE_A, ["--asr-only"], yt_ck_env)]
         if mode == "free":
-            return [("免 Cookie 直取字幕（快）", auto.ENGINE_A2, None, {}), yt_asr_step]
+            steps = [("免 Cookie 直取字幕（快）", auto.ENGINE_A2, None, {}), yt_asr_step]
+            if want == "both":
+                steps.append(("下载并保留音频", auto.ENGINE_A, ["--audio-only"], yt_ck_env))
+            return steps
         if task["plat"] == "bilibili":
             bili_ck = auto.cookie_file("bilibili")
             steps = [("方案 1：B站免登录字幕直取（快，不下载音频）", auto.ENGINE_B, None, {})]
             if bili_ck:
                 steps.append(("方案 2：带 B站 Cookie 直抓字幕（不下载音频）",
-                              auto.ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": bili_ck}))
-            steps.append(("方案 3：自动下载音频并本地转写", auto.ENGINE_A, ["--asr-only"], {}))
+                              auto.ENGINE_A, ["--no-asr"] + extra,
+                              {"YB_SCRIBE_COOKIE_FILE": bili_ck}))
+            steps.append(("方案 3：%s" % yt_asr_step[0], auto.ENGINE_A,
+                          ["--asr-only"] + extra, {}))
+            if want == "both":
+                steps.append(("方案 4：下载并保留音频", auto.ENGINE_A, ["--audio-only"], yt_ck_env))
             return steps
         steps = []
         if ext_ck:
             steps.append(("方案 1：扩展登录态直抓字幕（优先，复用日常浏览器）",
-                          auto.ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": ext_ck}))
+                          auto.ENGINE_A, ["--no-asr"] + extra, {"YB_SCRIBE_COOKIE_FILE": ext_ck}))
         if local_ck and os.path.abspath(local_ck) != os.path.abspath(ext_ck or ""):
             steps.append(("方案 %d：带本地 Cookie 直抓字幕" % (len(steps) + 1),
-                          auto.ENGINE_A, ["--no-asr"], {"YB_SCRIBE_COOKIE_FILE": local_ck}))
+                          auto.ENGINE_A, ["--no-asr"] + extra, {"YB_SCRIBE_COOKIE_FILE": local_ck}))
         steps.append(("方案 %d：免 Cookie 直取字幕（快，不下载音频）" % (len(steps) + 1),
                       auto.ENGINE_A2, None, {}))
         steps.append(("方案 %d：%s" % (len(steps) + 1, yt_asr_step[0]),
                       yt_asr_step[1], yt_asr_step[2], yt_asr_step[3]))
+        if want == "both":
+            steps.append(("方案 %d：下载并保留音频" % (len(steps) + 1),
+                          auto.ENGINE_A, ["--audio-only"], yt_ck_env))
         return steps
 
     @staticmethod
@@ -932,7 +1047,7 @@ class App:
         return "%d 秒" % sec if sec < 60 else "%d分%02d秒" % (sec // 60, sec % 60)
 
     def _render_progress(self, force=False):
-        """主界面「当前进度」只显示一行：当前方案 + 用时；方案 3 另给预计结束时间。"""
+        """主界面「当前进度」只显示一行：第几步 + 方案编号 + 用时；音频转写另给预计结束时间。"""
         running = [t for t in self.tasks if t["status"] == "running"]
         if not running:
             return
@@ -954,7 +1069,13 @@ class App:
             color = C["primary"]
         else:
             idx, total, label = p["step"], p["total"], p["label"]
-            short = label.split("：", 1)[-1] if "：" in label else label
+            # 智能降级会跳过中间方案，因此「第几步」与「方案几」分开显示，
+            # 避免把「第 2/2 步 · 方案 4」误读成「方案 2」。
+            if "：" in label:
+                scheme, short = label.split("：", 1)
+                scheme_prefix = scheme + "："
+            else:
+                scheme_prefix, short = "", label
             elapsed = max(0, int(now - p["step_started"]))
             if p.get("is_asr"):
                 eta = p.get("eta_total", 180)
@@ -971,11 +1092,12 @@ class App:
                     end_clock = time.strftime("%H:%M:%S", time.localtime(time.time() + remain))
                     tail = "已用 %s · %s预计 %s 结束（约还需 %s）" % (
                         self._fmt_dur(elapsed), dl, end_clock, self._fmt_dur(remain))
-                text = "%s#%s 方案 %d/%d：%s · %s" % (prefix, t["id"], idx, total, short, tail)
+                text = "%s#%s 第 %d/%d 步 · %s%s · %s" % (
+                    prefix, t["id"], idx, total, scheme_prefix, short, tail)
                 color = C["primary"]
             else:
-                text = "%s#%s 方案 %d/%d：%s … 已用 %s" % (
-                    prefix, t["id"], idx, total, short, self._fmt_dur(elapsed))
+                text = "%s#%s 第 %d/%d 步 · %s%s … 已用 %s" % (
+                    prefix, t["id"], idx, total, scheme_prefix, short, self._fmt_dur(elapsed))
                 color = C["text"]
         if text != self._last_progress_text or force:
             self._last_progress_text = text
@@ -1067,7 +1189,7 @@ class App:
                     step_env = step[3] if len(step) > 3 else {}
                     short = label_text.split("：", 1)[0]
                     self.q.put(("progress", tid, idx + 1, active_total, label_text))
-                    self.q.put(("status", "[任务#%s] 方案 %d/%d：%s" % (tid, idx + 1, active_total, label_text)))
+                    self.q.put(("status", "[任务#%s] 第 %d/%d 步 · %s" % (tid, idx + 1, active_total, label_text)))
                     step_all_env = dict(env)
                     for k, v in step_env.items():
                         if v:
@@ -1096,17 +1218,19 @@ class App:
                         asr_idx = next((j for j, s in enumerate(active_steps)
                                         if "--asr-only" in (s[2] or [])), None)
                         if asr_idx is not None and asr_idx > idx + 1:
+                            skipped = "、".join(s[0].split("：", 1)[0]
+                                                for s in active_steps[idx + 1:asr_idx])
                             self.push_log(
-                                "\n[任务#%s][智能降级] 扩展登录态有效，但%s；"
-                                "本地 Cookie / 免 Cookie 不可能绕过出口级限制，直接走音频转写兜底。\n"
-                                % (tid, block_reason))
+                                "\n[任务#%s][智能降级] 扩展登录态有效，但%s；跳过 %s"
+                                "（更弱的本地 Cookie / 免 Cookie 不可能绕过出口级限制），直接走%s。\n"
+                                % (tid, block_reason, skipped, active_steps[asr_idx][0]))
                             active_steps = active_steps[:idx + 1] + active_steps[asr_idx:]
                             active_total = len(active_steps)
                     if idx + 1 < len(active_steps):
-                        self.q.put(("status", "[任务#%s] 方案 %d/%d 未出稿 → 切换方案 %d/%d：%s" %
+                        self.q.put(("status", "[任务#%s] 第 %d/%d 步未出稿 → 自动尝试第 %d/%d 步：%s" %
                                     (tid, idx + 1, active_total, idx + 2, active_total,
                                      active_steps[idx + 1][0])))
-                        self.push_log("\n[任务#%s][自动切换] 方案 %d/%d 未出稿 → 自动尝试方案 %d/%d：%s"
+                        self.push_log("\n[任务#%s][自动切换] 第 %d/%d 步未出稿 → 自动尝试第 %d/%d 步：%s"
                                       "（无需手动选择；不想等可点「停止」）。\n" %
                                       (tid, idx + 1, active_total, idx + 2, active_total,
                                        active_steps[idx + 1][0]))
@@ -1135,15 +1259,22 @@ class App:
                 task["status"] = "done"
                 task["result"] = result
                 task["success_via"] = success_via or "自动降级"
+                is_audio = task.get("want") == "audio"
                 self.set_last_result(result)
-                self.push_log("\n[完成] 第 %s 条文字稿：%s（成功方式：%s；尝试过程：%s%s）\n" %
-                              (tid, result, task["success_via"],
+                if not is_audio:
+                    self.refresh_catalog(highlight=result)
+                self.push_log("\n[完成] 第 %s 条%s：%s（成功方式：%s；尝试过程：%s%s）\n" %
+                              (tid, "音频" if is_audio else "文字稿", result, task["success_via"],
                                " → ".join(tried) if tried else "方案 1", cost))
             else:
                 task["status"] = "failed"
-                hint = auto._diagnose_hint(task["plat"] or "youtube", "subs", output=out)
+                is_audio = task.get("want") == "audio"
+                hint = auto._diagnose_hint(task["plat"] or "youtube",
+                                           "audio" if is_audio else "subs", output=out)
                 tried_txt = "已依次尝试 %d 种方案（%s）；" % (len(tried), " → ".join(tried)) if tried else ""
-                task["error"] = tried_txt + (hint or "字幕与音频转写均未成功，可重试或检查 Cookie / 代理")
+                task["error"] = tried_txt + (hint or (
+                    "音频下载失败，可检查 Cookie / 代理后重试" if is_audio
+                    else "字幕与音频转写均未成功，可重试或检查 Cookie / 代理"))
                 self.push_log("\n[未出稿] 第 %s 条：%s%s\n" % (tid, task["error"], cost))
 
         self.running = any(t["status"] == "running" for t in self.tasks)
@@ -1191,7 +1322,7 @@ class App:
                 via = t.get("success_via") or "自动降级"
                 by_method[via] = by_method.get(via, 0) + 1
             via_txt = "（%s）" % "、".join("%s %d 条" % (k, v) for k, v in by_method.items()) if by_method else ""
-            tail = "，可点「重试失败项」或检查 Cookie / 代理后重试。" if failed else "，结果都在「输出」文件夹。"
+            tail = "，可点「重试失败项」或检查 Cookie / 代理后重试。" if failed else "，文字稿在「字幕目录」，音频在「音频」。"
             self.push_log("\n[队列完成] 成功 %d 条%s，失败 %d 条%s%s\n" %
                           (done, via_txt, failed, queue_cost, tail))
         self._refresh_queue_view()
@@ -1284,15 +1415,20 @@ class App:
         self._refresh_bridge_card()
 
     def on_start(self):
-        """点「开始队列」：输入区还有未加入的链接时自动入队，然后启动调度。"""
-        if self.running or self.queue_running:
+        """唯一入口：空闲=入队并启动；运行中/暂停中=把输入框链接追加到队尾，有空位立即补位。"""
+        pending = self.link_input.get("1.0", "end").strip()
+        if self.running or self.queue_running or self.paused:
+            if pending:
+                self.add_links_from_text(self.link_input.get("1.0", "end"))
+            else:
+                messagebox.showinfo("队列运行中",
+                                    "当前还有任务在跑，在上方贴新链接后再点「开始队列」即可追加到队尾。")
             return
         self.finish_reported = False
-        pending = self.link_input.get("1.0", "end").strip()
         if pending:
             self.add_links_from_text(self.link_input.get("1.0", "end"))
         if not any(t["status"] == "waiting" for t in self.tasks):
-            messagebox.showwarning("队列为空", "请先在上方输入视频链接（一行一个），点「加入队列」或直接点「开始队列」。")
+            messagebox.showwarning("队列为空", "请先在上方输入视频链接（一行一个），再点「开始队列」。")
             return
         if time.time() - self.proxy_probe_ts > 120:
             self._start_proxy_probe()   # 距上次自检超过 2 分钟，后台刷新一次
@@ -1341,7 +1477,7 @@ class App:
         if pending:
             ok = messagebox.askyesno(
                 "还有未完成任务",
-                "还有 %d 条未处理，关闭后队列不会保留（已生成的稿子都在输出文件夹），确定退出吗？" % pending)
+                "还有 %d 条未处理，关闭后队列不会保留（已生成的稿子都在「字幕目录」），确定退出吗？" % pending)
             if not ok:
                 return
             if self.running:
@@ -1363,11 +1499,75 @@ class App:
 
     def set_last_result(self, path):
         self.last_result = path
-        self.result_path_var.set("文件：%s" % path)
+        audio = is_audio_file(path)
+        self.result_title.configure(text="本次音频" if audio else "本次文字稿")
+        self.btn_result_locate.configure(text="打开音频文件夹" if audio else "在目录中查看")
+        self.btn_result_open.configure(text="播放音频" if audio else "查看文字稿")
+        # 音频没有「全文」可复制，隐藏该按钮，保持「复制文件」始终最左
+        if audio:
+            self.btn_result_copy_text.pack_forget()
+        else:
+            self.btn_result_copy_text.pack(side="right", padx=(0, 6), before=self.btn_result_open)
+        meta = None if audio else (catalog.read_meta(path) if path and os.path.isfile(path) else None)
+        if meta:
+            bits = [meta["title"], meta["time"], "%d 句" % meta["sentences"], meta["filename"]]
+            self.result_info_var.set(" · ".join(x for x in bits if x))
+        elif audio and os.path.isfile(path):
+            self.result_info_var.set("%s · %.1f MB · 保存在包内「音频」" %
+                                     (os.path.basename(path), os.path.getsize(path) / 1048576.0))
+        else:
+            self.result_info_var.set("")
         self.result_card.cv.pack(fill="x", pady=(0, 12), before=self.log_card.cv)
 
+    def _open_result(self, path):
+        if is_audio_file(path):
+            play_audio_file(path)
+        else:
+            self.open_reader(path)
+
+    def _locate_result(self, path):
+        if not path or not os.path.isfile(path):
+            messagebox.showinfo("没有结果文件", "还没有生成结果文件，先点「开始队列」吧。")
+            return
+        if is_audio_file(path):
+            reveal_in_explorer(path)
+        else:
+            self.show_page("字幕目录")
+            self.refresh_catalog(highlight=path)
+
     def open_last_result(self):
-        self.open_reader(self.last_result)
+        self._open_result(self.last_result)
+
+    def locate_last_result(self):
+        self._locate_result(self.last_result)
+
+    def _result_copy_tip(self, text):
+        self.result_copy_tip.configure(text=text)
+        self.root.after(2500, lambda: self.result_copy_tip.configure(text=""))
+
+    def _copy_files(self, paths, on_ok=None):
+        """把 TXT 文件本身放进剪贴板，可直接粘到豆包等 AI 窗口当附件。"""
+        ok, err = catalog.copy_files(paths)
+        if not ok:
+            messagebox.showerror("复制文件失败", err or "无法复制文件")
+            return False
+        valid = [p for p in (paths or []) if p and os.path.isfile(p)]
+        n = len(valid)
+        if n > 1:
+            tip = "已复制 %d 个文件，可直接粘贴 ✓" % n
+        elif n == 1 and is_audio_file(valid[0]):
+            tip = "已复制音频文件，可直接粘贴 ✓"
+        else:
+            tip = "已复制 TXT 文件，可直接粘到 AI 输入框 ✓"
+        if on_ok:
+            on_ok(tip)
+        return True
+
+    def copy_last_file(self):
+        if not self.last_result or not os.path.isfile(self.last_result):
+            messagebox.showinfo("没有结果文件", "还没有生成结果文件，先点「开始队列」吧。")
+            return
+        self._copy_files([self.last_result], self._result_copy_tip)
 
     def copy_last_result(self):
         if not self.last_result or not os.path.isfile(self.last_result):
@@ -1378,13 +1578,15 @@ class App:
                 txt = f.read()
             self.root.clipboard_clear()
             self.root.clipboard_append(txt)
-            self.push_log("\n[复制] 本次文字稿全文已复制到剪贴板。\n")
+            self._result_copy_tip("已复制全文 ✓")
         except Exception as e:
             messagebox.showerror("复制失败", str(e))
 
     def open_reader(self, path):
         """软件内置文字稿预览窗口：不依赖外部记事本，随时可打开 / 复制 / 转系统编辑器。"""
         if not path or not os.path.isfile(path):
+            # 文件不在了就顺手刷新目录，避免列表里继续留着已失效的记录
+            self.refresh_catalog(force=True)
             messagebox.showinfo("没有文字稿", "还没有生成文字稿，或文件已被移走。")
             return
         try:
@@ -1401,21 +1603,45 @@ class App:
         win.transient(self.root)
         head = tk.Frame(win, bg=C["bg"])
         head.pack(fill="x", padx=18, pady=(14, 8))
-        tk.Label(head, text=os.path.basename(path), font=(FONT, 11, "bold"),
-                 bg=C["bg"], fg=C["text"], wraplength=440,
-                 justify="left").pack(side="left", anchor="w")
-        btn(head, "关闭", lambda: win.destroy(), primary=False).pack(side="right")
-        btn(head, "用记事本打开", lambda: open_text_file(path), primary=False).pack(side="right", padx=(0, 8))
-        reader_tip = tk.Label(head, text="", font=(FONT, 9), bg=C["bg"], fg=C["ok"])
-        reader_tip.pack(side="right", padx=(0, 8))
+        ops = tk.Frame(head, bg=C["bg"])
+        ops.pack(side="right", anchor="n")
+        reader_tip = tk.Label(ops, text="", font=(FONT, 9), bg=C["bg"], fg=C["ok"])
+        reader_tip.pack(side="left", padx=(0, 8))
+
+        def show_tip(text):
+            reader_tip.configure(text=text)
+            win.after(2200, lambda: reader_tip.configure(text=""))
 
         def copy_reader():
             self.root.clipboard_clear()
             self.root.clipboard_append(txt)
-            reader_tip.configure(text="已复制 ✓")
-            win.after(2000, lambda: reader_tip.configure(text=""))
+            show_tip("已复制全文 ✓")
 
-        btn(head, "复制全文", copy_reader, primary=False).pack(side="right", padx=(0, 8))
+        def copy_reader_file():
+            self._copy_files([path], lambda _t: show_tip("已复制 TXT 文件 ✓"))
+
+        # 按钮统一在右侧、等间距、同一配色；窗口变窄只缩左侧文件名，不挤压按钮
+        # side="right" 后打包的更靠左：统一「复制文件 → 复制全文 → 用记事本打开 → 关闭」
+        btn(ops, "关闭", lambda: win.destroy(), primary=False).pack(side="right")
+        btn(ops, "用记事本打开", lambda: open_text_file(path),
+            primary=False).pack(side="right", padx=(0, 8))
+        btn(ops, "复制全文", copy_reader, primary=False).pack(side="right", padx=(0, 8))
+        btn(ops, "复制文件", copy_reader_file, primary=False).pack(side="right", padx=(0, 8))
+        name_lbl = tk.Label(head, text="", font=(FONT, 11, "bold"),
+                            bg=C["bg"], fg=C["text"], anchor="w", justify="left")
+        name_lbl.pack(side="left", fill="x", expand=True, padx=(0, 12))
+
+        def relayout(_e=None):
+            w = head.winfo_width()
+            if w <= 1:
+                return
+            avail = max(60, w - ops.winfo_reqwidth() - 12)
+            text = fit_two_lines(os.path.basename(path), avail, name_lbl.cget("font"))
+            if text != name_lbl.cget("text"):
+                name_lbl.configure(text=text)
+
+        head.bind("<Configure>", relayout)
+        win.after(50, relayout)
         body = tk.Frame(win, bg=C["card"])
         body.pack(fill="both", expand=True, padx=18, pady=(0, 16))
         t = tk.Text(body, font=(FONT, 10), relief="flat", bg="#FFFFFF", fg=C["text"],
@@ -1430,15 +1656,28 @@ class App:
         t.configure(state="disabled")
 
     # ---------- 状态徽章 ----------
+    def set_output_mode(self, mode):
+        """三选一分段：决定之后入队任务的产物类型，不影响已在跑的任务。"""
+        self.output_mode = mode
+        for k, b in getattr(self, "mode_buttons", {}).items():
+            on = (k == mode)
+            b.configure(
+                bg=C["primary"] if on else "#FFFFFF",
+                fg="#FFFFFF" if on else C["text"],
+                activebackground=C["primary_hover"] if on else C["primary"],
+                activeforeground="#FFFFFF",
+                highlightbackground=C["primary"] if on else C["border"],
+                font=(FONT, 8, "bold" if on else "normal"),
+            )
+
     def set_mode(self, mode, guide=""):
         self.mode = mode
-        for b in (self.btn_start, self.btn_guide, self.btn_cookie_goto,
+        for b in (self.btn_start, self.btn_cookie_goto,
                   self.btn_pause, self.btn_resume, self.btn_stop):
             b.pack_forget()
         if self.cookie_gate:
-            self.btn_guide.pack(side="left")
             self.btn_start.configure(text="已配好 Cookie，继续队列")
-            self.btn_start.pack(side="left", padx=(8, 0))
+            self.btn_start.pack(side="left")
             self.btn_cookie_goto.pack(side="left", padx=(8, 0))
         elif self.paused:
             self.btn_resume.pack(side="left")
@@ -1477,7 +1716,7 @@ class App:
         ok, name, mtime = auto.cookie_info("youtube")
         level, detail = auto.cookie_expiry_info("youtube")
         if ext_ck:
-            guide = "扩展登录态已同步，输入链接会优先用扩展直抓；可批量加入 YouTube / B站链接"
+            guide = "可批量加入 YouTube / B站链接"
         elif not ok:
             guide = "未配置 YouTube Cookie：队列含 YouTube 链接时会自动弹出配置引导"
         elif level == "expired":
@@ -1540,7 +1779,8 @@ class App:
                 "[已停止]", "[提示]", "[检测]", "[复制]", "[Cookie]", "[浏览器会话]",
                 "[浏览器手动窗口]", "[手动窗口]", "正在尝试客户端身份",
                 "[判断]", "路线A2", "[免 Cookie]", "[失败]",
-                ">>> 正在下载音频", "没抓到字幕", "音频已下载", "临时音频已自动清理")
+                ">>> 正在下载音频", "没抓到字幕", "音频已下载", "音频已保存",
+                "音频已存在", "临时音频已自动清理")
         if any(k in t for k in keys):
             return t[:130]
         if "%" in t and any(k in t for k in ("下载", "ETA", "at ")):
@@ -1593,9 +1833,12 @@ class App:
                     self._ext_helper_status(item[1])
                 elif item[0] == "probe":
                     self._apply_probe_result(item[1])
-                    self.push_log("\n[出口自检] %s（代理：%s）\n" %
-                                  (self.proxy_probe["reason"],
-                                   self.proxy_probe.get("proxy") or "直连"))
+                    probe_key = (self.proxy_probe["level"], self.proxy_probe["reason"],
+                                 self.proxy_probe.get("proxy") or "直连")
+                    if probe_key != getattr(self, "_last_probe_log", None):
+                        self._last_probe_log = probe_key
+                        self.push_log("\n[出口自检] %s（代理：%s）\n" %
+                                      (self.proxy_probe["reason"], probe_key[2]))
                 elif item[0] == "exit_compare":
                     self._apply_exit_compare(item[1], item[2] if len(item) > 2 else "")
                 elif item[0] == "status":
@@ -1663,13 +1906,11 @@ class App:
                     if ok:
                         self._after_cookie_installed("界面导入")
                 elif item[0] == "cookie_test":
-                    level, msg = item[1], item[2]
+                    _platform, level, msg = item[1], item[2], item[3]
                     ok = (level == "ok")
                     self.cookie_test_status.configure(
                         text="● " + msg, fg=C["ok"] if ok else C["bad"])
-                    if hasattr(self, "btn_test_cookie"):
-                        _lvl, _detail = auto.cookie_expiry_info("youtube")
-                        self._set_btn_state(self.btn_test_cookie, _lvl in ("ok", "unknown"), False)
+                    self._update_cookie_test_buttons()
         except queue.Empty:
             pass
         self._render_progress()   # 每秒刷新已用时间与预计结束时间
@@ -1765,8 +2006,14 @@ class App:
         self.cookie_page_badge.pack(anchor="w")
         self.cookie_page_info = label(c0, "", 10, color=C["muted"])
         self.cookie_page_info.pack(anchor="w", pady=(10, 8))
-        self.btn_test_cookie = btn(c0, "测试 Cookie（验证是否仍有效）", self.on_test_cookie, primary=False)
-        self.btn_test_cookie.pack(anchor="w")
+        test_row = tk.Frame(c0, bg=C["card"])
+        test_row.pack(anchor="w")
+        self.btn_test_yt_cookie = btn(test_row, "测试 YouTube Cookie",
+                                      lambda: self.on_test_cookie("youtube"), primary=False)
+        self.btn_test_yt_cookie.pack(side="left")
+        self.btn_test_bili_cookie = btn(test_row, "测试 B站 Cookie",
+                                        lambda: self.on_test_cookie("bilibili"), primary=False)
+        self.btn_test_bili_cookie.pack(side="left", padx=(8, 0))
         self.cookie_test_status = label(c0, "", 9, color=C["muted"], wraplength=820)
         self.cookie_test_status.pack(anchor="w", pady=(8, 0))
 
@@ -2109,6 +2356,17 @@ class App:
         else:
             self.cookie_page_info.configure(
                 text="当前文件：%s（%s）· %s · 导入新 Cookie 会自动替换旧文件。" % (name, mtime, detail))
+        self._update_cookie_test_buttons()
+
+    def _update_cookie_test_buttons(self):
+        """两个平台的测试按钮各自按对应 Cookie 是否存在决定可用性。"""
+        if not hasattr(self, "btn_test_yt_cookie"):
+            return
+        yt_lvl = auto.cookie_expiry_info("youtube")[0]
+        yt_ok = bool(auto.ext_cookie_file()) or yt_lvl in ("ok", "unknown")
+        bili_ok = auto.cookie_expiry_info("bilibili")[0] in ("ok", "unknown")
+        self._set_btn_state(self.btn_test_yt_cookie, yt_ok, False)
+        self._set_btn_state(self.btn_test_bili_cookie, bili_ok, False)
 
     @staticmethod
     def _set_btn_state(button, enabled, primary=True, danger=False):
@@ -2121,18 +2379,23 @@ class App:
             fg=on_fg if enabled else "#94A3B8",
             highlightbackground=on_border if enabled else C["border"])
 
-    def on_test_cookie(self):
-        """真实请求验证 Cookie（优先测扩展同步登录态，其次测本地 Cookie）。"""
-        p = auto.ext_cookie_file() or auto.cookie_file("youtube")
+    def on_test_cookie(self, platform="youtube"):
+        """真实请求验证对应平台 Cookie（YouTube 优先测扩展同步登录态）。"""
+        is_bili = (platform == "bilibili")
+        name = "B站" if is_bili else "YouTube"
+        p = (auto.cookie_file("bilibili") if is_bili
+             else (auto.ext_cookie_file() or auto.cookie_file("youtube")))
+        button = self.btn_test_bili_cookie if is_bili else self.btn_test_yt_cookie
         if not p:
-            self._set_cookie_status(self.cookie_test_status, False, "还没有可测试的 YouTube Cookie。")
+            self._set_cookie_status(self.cookie_test_status, False, "还没有可测试的 %s Cookie。" % name)
             return
-        self._set_btn_state(self.btn_test_cookie, False, False)
-        self.cookie_test_status.configure(text="● 正在访问 YouTube 验证 Cookie...", fg=C["muted"])
+        self._set_btn_state(button, False, False)
+        self.cookie_test_status.configure(text="● 正在访问 %s 验证 Cookie..." % name, fg=C["muted"])
 
         def worker():
-            level, msg = browser_mod.test_cookie_live(p)
-            self.q.put(("cookie_test", level, msg))
+            level, msg = (browser_mod.test_bili_cookie_live(p) if is_bili
+                          else browser_mod.test_cookie_live(p))
+            self.q.put(("cookie_test", platform, level, msg))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2281,89 +2544,399 @@ class App:
         if ok:
             self._after_cookie_installed("粘贴内容")
 
-    # ---------- 页 3：历史输出 ----------
-    def _build_page_history(self):
-        p = self._page("历史输出")
-        tk.Label(p, text="历史输出", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(p, text="已生成的 TXT 文字稿都在这里，可搜索、预览、打开、一键复制。",
-                 font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 14))
+    # ---------- 页 3：字幕目录 ----------
+    def _build_page_catalog(self):
+        p = self._page("字幕目录")
+        tk.Label(p, text="字幕目录", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(p, text="所有做成功的文字稿都在这里，按时间倒序；按住 Ctrl / Shift 可多选，点「复制文件」把 1 个或多个 TXT 直接粘到豆包等 AI 输入框；也可预览全文、重新抓取或删除，不用再进文件夹找。",
+                 font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 12))
+
         card = Card(p)
         card.pack_card(fill="both", expand=True)
-        inner = tk.Frame(card, padx=18, pady=14)
+        inner = tk.Frame(card, padx=16, pady=14)
         inner.pack(fill="both", expand=True)
 
+        # 顶部筛选栏
         top = tk.Frame(inner, bg=C["card"])
         top.pack(fill="x", pady=(0, 10))
-        self.history_search = tk.StringVar()
-        self.history_search.trace_add("write", lambda *a: self.refresh_history())
-        tk.Entry(top, textvariable=self.history_search, font=(FONT, 10), relief="flat",
-                 bg="#F8FAFC", highlightthickness=1, highlightbackground=C["border"]).pack(side="left", fill="x", expand=True, ipady=6)
-        btn(top, "打开选中", self.open_selected_history, primary=False).pack(side="left")
-        btn(top, "打开输出文件夹", lambda: open_folder(OUT_DIR), primary=False).pack(side="left", padx=8)
-        btn(top, "复制全文", self.copy_history, primary=False).pack(side="left")
+        self._catalog_search_job = None
+        self.catalog_search = tk.StringVar()
+        self.catalog_search.trace_add("write", lambda *a: self._schedule_catalog_refresh())
+        tk.Entry(top, textvariable=self.catalog_search, font=(FONT, 10), relief="flat",
+                 bg="#F8FAFC", highlightthickness=1, highlightbackground=C["border"]
+                 ).pack(side="left", fill="x", expand=True, ipady=5)
+        self.catalog_platform = tk.StringVar(value="全部平台")
+        browser_dropdown(top, self.catalog_platform, ("全部平台", "YouTube", "B站")).pack(side="left", padx=(8, 0))
+        self.catalog_platform.trace_add("write", lambda *a: self.refresh_catalog())
+        self.catalog_sort = tk.StringVar(value="最新优先")
+        browser_dropdown(top, self.catalog_sort,
+                         ("最新优先", "最早优先", "标题 A-Z", "标题 Z-A", "句数多优先")
+                         ).pack(side="left", padx=(8, 0))
+        self.catalog_sort.trace_add("write", lambda *a: self.refresh_catalog())
+        btn(top, "刷新", self._on_catalog_refresh_button,
+            primary=False, small=True).pack(side="left", padx=(8, 0))
+        self.btn_catalog_delete = btn(top, "删除选中", self.delete_selected_catalog,
+                                      primary=False, small=True)
+        self.btn_catalog_delete.configure(fg=C["bad"], highlightbackground=C["bad"])
+        self.btn_catalog_delete.pack(side="left", padx=(8, 0))
+        count_row = tk.Frame(inner, bg=C["card"])
+        count_row.pack(fill="x", pady=(0, 8))
+        self.catalog_count = tk.Label(count_row, text="", font=(FONT, 8), bg=C["card"],
+                                      fg=C["muted"], anchor="w")
+        self.catalog_count.pack(side="left")
+        # 复制反馈放在计数行右侧，绝不挤在按钮行末尾被裁掉
+        self.catalog_tip = tk.Label(count_row, text="", font=(FONT, 9, "bold"),
+                                    bg=C["card"], fg=C["ok"], anchor="e")
+        self.catalog_tip.pack(side="right", padx=(8, 0))
 
         body = tk.Frame(inner, bg=C["card"])
         body.pack(fill="both", expand=True)
-        self.history_list = tk.Listbox(body, font=(FONT, 9), relief="flat", bg="#F8FAFC",
-                                       fg=C["text"], highlightthickness=1, highlightbackground=C["border"], width=42)
-        self.history_list.pack(side="left", fill="y")
-        self.history_list.bind("<<ListboxSelect>>", self.preview_history)
-        self.history_list.bind("<Double-Button-1>", lambda e: self.open_selected_history())
-        self.history_text = tk.Text(body, font=(FONT, 9), relief="flat", bg="#FFFFFF", fg=C["text"],
-                                    wrap="word", state="disabled", highlightthickness=1, highlightbackground=C["border"])
-        self.history_text.pack(side="right", fill="both", expand=True, padx=(10, 0))
-        self.history_files = []
 
-    def refresh_history(self):
-        self.history_list.delete(0, "end")
-        self.history_files = []
-        q = self.history_search.get().strip().lower()
-        files = glob.glob(os.path.join(OUT_DIR, "*.txt"))
-        files.sort(key=auto.file_mtime_ns, reverse=True)
-        for f in files:
-            name = os.path.basename(f)
-            if q and q not in name.lower():
+        # 左侧：表格列表（标题 / 生成时间 / 平台 / 句数）
+        st = ttk.Style()
+        st.configure("YB.Treeview", font=(FONT, 9), rowheight=28, background="#F8FAFC",
+                     fieldbackground="#F8FAFC", foreground=C["text"], borderwidth=0)
+        st.configure("YB.Treeview.Heading", font=(FONT, 9, "bold"), background="#EFF6FF",
+                     foreground=C["primary"], relief="flat")
+        st.map("YB.Treeview", background=[("selected", "#DBEAFE")],
+               foreground=[("selected", C["primary"])])
+        left = tk.Frame(body, bg=C["card"], width=340)
+        left.pack(side="left", fill="y", padx=(0, 12))
+        left.pack_propagate(False)
+        self.catalog_tree = ttk.Treeview(left, style="YB.Treeview", show="headings",
+                                         columns=("title", "time", "platform", "sentences"),
+                                         selectmode="extended")
+        for col, text, width, stretch in (("title", "标题", 150, True),
+                                          ("time", "生成时间", 98, False),
+                                          ("platform", "平台", 44, False),
+                                          ("sentences", "句数", 34, False)):
+            self.catalog_tree.heading(col, text=text,
+                                      command=lambda c=col: self._sort_catalog_by(c))
+            self.catalog_tree.column(col, width=width, stretch=stretch, anchor="w")
+        tsb = ttk.Scrollbar(left, orient="vertical", command=self.catalog_tree.yview)
+        self.catalog_tree.configure(yscrollcommand=tsb.set)
+        tsb.pack(side="right", fill="y")
+        self.catalog_tree.pack(side="left", fill="both", expand=True)
+        self.catalog_tree.bind("<<TreeviewSelect>>", self._on_catalog_select)
+        self.catalog_tree.bind("<Double-Button-1>", lambda e: self.open_selected_catalog())
+        self.catalog_tree.bind("<Control-c>", lambda e: self.copy_catalog_files())
+
+        # 右侧：全文预览 + 来源链接 + 快捷操作
+        right = tk.Frame(body, bg=C["card"])
+        right.pack(side="right", fill="both", expand=True)
+        self.catalog_title = tk.Label(right, text="", font=(FONT, 12, "bold"), bg=C["card"],
+                                      fg=C["text"], anchor="w", justify="left", wraplength=480)
+        self.catalog_title.pack(anchor="w")
+        self.catalog_meta = tk.Label(right, text="", font=(FONT, 9), bg=C["card"],
+                                     fg=C["muted"], anchor="w", justify="left", wraplength=480)
+        self.catalog_meta.pack(anchor="w", pady=(4, 0))
+        self.catalog_source = tk.Label(right, text="", font=(FONT, 8), bg=C["card"], fg=C["primary"],
+                                       anchor="w", justify="left", wraplength=480, cursor="hand2")
+        self.catalog_source.pack(anchor="w", pady=(4, 0))
+        self.catalog_source.bind("<Button-1>", lambda e: self.copy_catalog_link())
+
+        ops = tk.Frame(right, bg=C["card"])
+        ops.pack(fill="x", pady=(10, 8))
+        # 所有快捷按钮同色同间距：默认白底黑字，鼠标按下/悬停时才变蓝底白字
+        self.catalog_copy_file_btn = btn(ops, "复制文件", self.copy_catalog_files,
+                                         primary=False, small=True)
+        self.catalog_copy_file_btn.pack(side="left", padx=(0, 6))
+        self.catalog_copy_btn = btn(ops, "复制全文", self.copy_catalog, primary=False, small=True)
+        self.catalog_copy_btn.pack(side="left", padx=(0, 6))
+        btn(ops, "大字阅读", self.open_selected_catalog,
+            primary=False, small=True).pack(side="left", padx=(0, 6))
+        btn(ops, "复制来源链接", self.copy_catalog_link,
+            primary=False, small=True).pack(side="left", padx=(0, 6))
+        btn(ops, "打开原视频", self.open_catalog_video,
+            primary=False, small=True).pack(side="left", padx=(0, 6))
+        btn(ops, "重新抓取", self.regrab_catalog,
+            primary=False, small=True).pack(side="left", padx=(0, 6))
+
+        tframe = tk.Frame(right, bg="#FFFFFF", highlightthickness=1, highlightbackground=C["border"])
+        tframe.pack(fill="both", expand=True)
+        self.catalog_text = tk.Text(tframe, font=(FONT, 9), relief="flat", bg="#FFFFFF", fg=C["text"],
+                                    wrap="word", state="disabled", highlightthickness=0)
+        ct_sb = tk.Scrollbar(tframe, command=self.catalog_text.yview, width=10)
+        self.catalog_text.configure(yscrollcommand=ct_sb.set)
+        ct_sb.pack(side="right", fill="y")
+        self.catalog_text.pack(side="left", fill="both", expand=True, padx=10, pady=8)
+
+        self.catalog_items = []
+        self.catalog_selected_path = None
+        self._catalog_refreshing = False
+        self._catalog_search_job = None
+
+    def _on_catalog_refresh_button(self):
+        self.refresh_catalog(force=True)
+        self._auto_fix_catalog_titles(force=True)
+
+    def _auto_fix_catalog_titles(self, force=False):
+        """后台补全存量稿里标题仍是视频ID的条目：写首行标题 + 按真标题重命名。
+        全程不弹窗、不阻塞界面；已试过且失败的本次会话不再重试（点「刷新」可重试）。"""
+        if getattr(self, "_title_fix_running", False):
+            return
+        try:
+            all_items = catalog.scan(OUT_DIR)
+        except Exception:
+            return
+        cands = []
+        for m in all_items:
+            if not m["id_like"] or not m["url"]:
                 continue
-            self.history_files.append(f)
-            self.history_list.insert("end", "  " + name)
-        if self.history_files:
-            self.history_list.selection_set(0)
-            self.preview_history()
-
-    def preview_history(self, _e=None):
-        sel = self.history_list.curselection()
-        if not sel or sel[0] >= len(self.history_files):
+            if force:
+                self._title_fix_tried.discard(m["url"])
+            if m["url"] not in self._title_fix_tried:
+                self._title_fix_tried.add(m["url"])
+                cands.append(m)
+        if not cands:
             return
-        p = self.history_files[sel[0]]
+        self._title_fix_running = True
+
+        def worker():
+            fixed = {}
+            for m in cands:
+                try:
+                    title = catalog.lookup_title(m["url"])
+                    if title and not catalog.is_id_like(title):
+                        new_path = catalog.apply_title(m["path"], title)
+                        if new_path:
+                            fixed[m["path"]] = new_path
+                except Exception:
+                    pass
+
+            def done():
+                self._title_fix_running = False
+                if fixed:
+                    if self.last_result in fixed:
+                        self.last_result = fixed[self.last_result]
+                    if self.catalog_selected_path in fixed:
+                        self.catalog_selected_path = fixed[self.catalog_selected_path]
+                    self.push_log("\n[目录] 已自动补全 %d 份文字稿的真实标题。\n" % len(fixed))
+                    self.refresh_catalog()
+
+            self.root.after(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _schedule_catalog_refresh(self):
+        """搜索框防抖，避免每敲一个字都重建整张表。"""
+        if self._catalog_search_job:
+            try:
+                self.root.after_cancel(self._catalog_search_job)
+            except Exception:
+                pass
+        self._catalog_search_job = self.root.after(180, self.refresh_catalog)
+
+    def _sort_catalog_by(self, col):
+        if col == "title":
+            self.catalog_sort.set("标题 Z-A" if self.catalog_sort.get() == "标题 A-Z" else "标题 A-Z")
+        elif col == "time":
+            self.catalog_sort.set("最早优先" if self.catalog_sort.get() == "最新优先" else "最新优先")
+        elif col == "platform":
+            cycle = ("全部平台", "B站", "YouTube")
+            cur = self.catalog_platform.get()
+            self.catalog_platform.set(cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else "全部平台")
+        elif col == "sentences":
+            self.catalog_sort.set("最新优先" if self.catalog_sort.get() == "句数多优先" else "句数多优先")
+
+    def _catalog_tip(self, text):
+        self.catalog_tip.configure(text=text)
+        if text:
+            self.root.after(2200, lambda: self.catalog_tip.configure(text=""))
+
+    def refresh_catalog(self, highlight=None, force=False):
+        """直接扫描「输出」刷新目录，不依赖任何索引文件；force=True 忽略缓存重读。"""
+        if not hasattr(self, "catalog_tree"):
+            return
+        self._catalog_refreshing = True
         try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                txt = f.read()
-        except Exception as e:
-            txt = str(e)
-        self.history_text.configure(state="normal")
-        self.history_text.delete("1.0", "end")
-        self.history_text.insert("1.0", txt)
-        self.history_text.configure(state="disabled")
+            all_items = catalog.scan(OUT_DIR, force=force)
+            items = list(all_items)
+            q = self.catalog_search.get().strip().lower()
+            plat = self.catalog_platform.get()
+            if plat != "全部平台":
+                items = [m for m in items if m["platform"] == plat]
+            if q:
+                items = [m for m in items if q in (m["title"] + " " + m["filename"] + " " +
+                                                   m["url"] + " " + m["text"]).lower()]
+            sort_mode = self.catalog_sort.get()
+            if sort_mode == "最早优先":
+                items.sort(key=lambda m: m["mtime_ns"])
+            elif sort_mode == "标题 A-Z":
+                items.sort(key=lambda m: m["title"].lower())
+            elif sort_mode == "标题 Z-A":
+                items.sort(key=lambda m: m["title"].lower(), reverse=True)
+            elif sort_mode == "句数多优先":
+                items.sort(key=lambda m: (m["sentences"], m["mtime_ns"]), reverse=True)
+            self.catalog_items = items
+            self._catalog_total = len(all_items)
+            self.catalog_tree.delete(*self.catalog_tree.get_children())
+            for m in items:
+                self.catalog_tree.insert("", "end", iid=m["path"],
+                                         values=(m["title"], m["time"], m["platform"] or "-",
+                                                 "%d 句" % m["sentences"] if m["sentences"] else "-"))
+            target = highlight or self.catalog_selected_path
+            if target and any(m["path"] == target for m in items):
+                self.catalog_tree.selection_set(target)
+                self.catalog_tree.focus(target)
+            elif items:
+                first = items[0]["path"]
+                self.catalog_tree.selection_set(first)
+                self.catalog_tree.focus(first)
+            else:
+                self.catalog_selected_path = None
+            self._update_catalog_count()
+            self.preview_catalog()
+        finally:
+            self._catalog_refreshing = False
 
-    def open_selected_history(self):
-        sel = self.history_list.curselection()
-        if not sel or sel[0] >= len(self.history_files):
-            messagebox.showinfo("未选择", "请先在左侧列表选一个文字稿。")
+    def _on_catalog_select(self, _e=None):
+        if not self._catalog_refreshing:
+            self._update_catalog_count()
+            self.preview_catalog()
+
+    def _update_catalog_count(self):
+        total = getattr(self, "_catalog_total", 0)
+        n_sel = len(self.catalog_tree.selection())
+        extra = " · 已选 %d 份" % n_sel if n_sel > 1 else ""
+        self.catalog_count.configure(text="共 %d 份文字稿 · 当前显示 %d 份%s" %
+                                     (total, len(self.catalog_items), extra))
+        self.catalog_copy_file_btn.configure(
+            text=("复制 %d 个文件" % n_sel) if n_sel > 1 else "复制文件")
+
+    def _selected_catalog_metas(self):
+        sel = self.catalog_tree.selection()
+        if not sel:
+            return []
+        by_path = {m["path"]: m for m in self.catalog_items}
+        return [by_path[p] for p in sel if p in by_path]
+
+    def _selected_catalog_meta(self):
+        metas = self._selected_catalog_metas()
+        return metas[0] if metas else None
+
+    def preview_catalog(self):
+        m = self._selected_catalog_meta()
+        self.catalog_selected_path = m["path"] if m else None
+        has = bool(m)
+        for b in (self.catalog_copy_file_btn, self.catalog_copy_btn, self.btn_catalog_delete):
+            b.configure(state="normal" if has else "disabled")
+        if not m:
+            self.catalog_title.configure(text="还没有文字稿")
+            self.catalog_meta.configure(text="在「一键抓字幕」粘贴链接开始，成稿会自动出现在这里。")
+            self.catalog_source.configure(text="")
+            self.catalog_text.configure(state="normal")
+            self.catalog_text.delete("1.0", "end")
+            self.catalog_text.configure(state="disabled")
             return
-        self.open_reader(self.history_files[sel[0]])
+        self.catalog_title.configure(text=m["title"])
+        bits = [x for x in (m["time"], m["platform"], "%d 句" % m["sentences"] if m["sentences"] else "",
+                            m["size"], m["filename"]) if x]
+        self.catalog_meta.configure(text=" · ".join(bits))
+        self.catalog_source.configure(text=("来源：%s  （点此复制链接）" % m["url"]) if m["url"] else "（这份稿子没有记录来源链接）")
+        self.catalog_text.configure(state="normal")
+        self.catalog_text.delete("1.0", "end")
+        self.catalog_text.insert("1.0", m["text"])
+        self.catalog_text.configure(state="disabled")
+        self.catalog_text.see("1.0")
 
-    def copy_history(self):
-        sel = self.history_list.curselection()
-        if not sel or sel[0] >= len(self.history_files):
+    def copy_catalog_files(self):
+        """把选中的 1 个或多个 TXT 文件放进剪贴板，可直接粘进豆包等 AI 输入框。"""
+        metas = self._selected_catalog_metas()
+        if not metas:
+            return
+        paths = [m["path"] for m in metas]
+        self._copy_files(paths, self._catalog_tip)
+
+    def copy_catalog(self):
+        m = self._selected_catalog_meta()
+        if not m:
             return
         try:
-            with open(self.history_files[sel[0]], "r", encoding="utf-8", errors="replace") as f:
-                txt = f.read()
             self.root.clipboard_clear()
-            self.root.clipboard_append(txt)
-            messagebox.showinfo("已复制", "全文已复制到剪贴板。")
+            self.root.clipboard_append(m["text"])
+            extra = "（仅第 1 份；多份请用「复制文件」）" if len(self.catalog_tree.selection()) > 1 else ""
+            self._catalog_tip("已复制全文%s ✓" % extra)
         except Exception as e:
             messagebox.showerror("复制失败", str(e))
+
+    def copy_catalog_link(self):
+        m = self._selected_catalog_meta()
+        if not m or not m["url"]:
+            self._catalog_tip("无来源链接")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(m["url"])
+            self._catalog_tip("链接已复制 ✓")
+        except Exception as e:
+            messagebox.showerror("复制失败", str(e))
+
+    def open_catalog_video(self):
+        m = self._selected_catalog_meta()
+        if not m or not m["url"]:
+            self._catalog_tip("无来源链接")
+            return
+        webbrowser.open(m["url"])
+
+    def open_selected_catalog(self):
+        m = self._selected_catalog_meta()
+        if m:
+            self.open_reader(m["path"])
+
+    def regrab_catalog(self):
+        m = self._selected_catalog_meta()
+        if not m or not m["url"]:
+            self._catalog_tip("无来源链接，无法重抓")
+            return
+        n = self.add_links_from_text(m["url"], clear=False)
+        self.show_page("抓字幕")
+        if n:
+            self.push_log("\n[目录] 已把「%s」重新加入队列，开始重抓。\n" % m["title"])
+            if not (self.running or self.queue_running):
+                self.on_start()
+        else:
+            self.push_log("\n[目录] 该视频已在队列中。\n")
+
+    def delete_selected_catalog(self):
+        metas = self._selected_catalog_metas()
+        if not metas:
+            return
+        if len(metas) == 1:
+            msg = "确定把这份文字稿移到回收站吗？\n\n%s\n\n（可从回收站恢复，不影响视频本身）" % metas[0]["title"]
+        else:
+            titles = "\n".join("· " + m["title"][:60] for m in metas[:5])
+            more = "\n… 以及另外 %d 份" % (len(metas) - 5) if len(metas) > 5 else ""
+            msg = ("确定把选中的 %d 份文字稿移到回收站吗？\n\n%s%s\n\n"
+                   "（可从回收站恢复，不影响视频本身）" % (len(metas), titles, more))
+        if not messagebox.askyesno("删除文字稿", msg):
+            return
+        done_paths, failed = [], []
+        for m in metas:
+            ok, err = catalog.recycle(m["path"])
+            if ok:
+                done_paths.append(m["path"])
+            else:
+                failed.append("%s：%s" % (m["filename"], err or "无法删除该文件"))
+        if done_paths:
+            self.push_log("\n[目录] 已把 %d 份文字稿移到回收站。\n" % len(done_paths))
+        if failed:
+            messagebox.showwarning("部分删除失败",
+                                   "成功 %d 份，失败 %d 份：\n%s" %
+                                   (len(done_paths), len(failed), "\n".join(failed[:5])))
+        if self.last_result in done_paths:
+            rest = catalog.scan(OUT_DIR)
+            self.last_result = None
+            if rest:
+                self.set_last_result(rest[0]["path"])
+            else:
+                self.result_card.cv.pack_forget()
+        self.catalog_selected_path = None
+        self.refresh_catalog()
+
+    def locate_catalog(self, path):
+        self.show_page("字幕目录")
+        self.refresh_catalog(highlight=path)
 
     # ---------- 页 4：歌词时间轴对齐（引导页） ----------
     def _build_page_lyrics(self):
@@ -2393,12 +2966,12 @@ class App:
         inner.pack(fill="x")
         label(inner, "三步流程", 11, True).pack(anchor="w")
         for i, step in enumerate((
-            "1. 先用本工具「一键抓字幕」把视频音频抽出到「音频」目录（或自己准备音频文件）",
+            "1. 自己准备视频音频文件（本工具抓完字幕后会自动删除临时音频，不保留）",
             "2. 点上方任一链接 → 上传音频 + 粘贴歌词 → 导出 SRT（UTF-8）",
-            "3. 剪映专业版「文本 → 本地字幕 → 导入」→ 免费铺轨",
+            "3. 剪映专业版「文本 → 本地字幕 → 导入」→ 免费铺轨；文字稿可在「字幕目录」一键复制",
         ), 1):
             label(inner, step, 9, color=C["muted"]).pack(anchor="w", pady=(6, 0))
-        btn(inner, "打开输出 / 音频目录", lambda: open_folder(os.path.join(BASE, "音频")), primary=False).pack(anchor="w", pady=(12, 0))
+        btn(inner, "查看字幕目录", lambda: self.show_page("字幕目录"), primary=False).pack(anchor="w", pady=(12, 0))
 
     def copy_text(self, s):
         self.root.clipboard_clear()
@@ -2409,7 +2982,7 @@ class App:
     def _build_page_settings(self):
         p = self._page("设置")
         tk.Label(p, text="设置", font=(FONT, 18, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
-        tk.Label(p, text="全部配置保存在包内「配置.json」，不写注册表、不写 AppData。",
+        tk.Label(p, text="全部配置保存在包内「运行环境\\配置.json」，不写注册表、不写 AppData。",
                  font=(FONT, 9), bg=C["bg"], fg=C["muted"]).pack(anchor="w", pady=(4, 14))
 
         card = Card(p)
@@ -2449,7 +3022,7 @@ class App:
         cfg = load_config()
         cfg["proxy"] = self.proxy_var.get().strip()
         save_config(cfg)
-        messagebox.showinfo("已保存", "代理设置已保存到包内「配置.json」。")
+        messagebox.showinfo("已保存", "代理设置已保存到包内「运行环境\\配置.json」。")
 
     def update_ytdlp(self):
         if self.running or self.queue_running:

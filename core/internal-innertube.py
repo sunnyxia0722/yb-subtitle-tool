@@ -47,7 +47,7 @@ def detect_proxy():
     # 优先用 GUI 设置页手填的代理；socks5:// 统一转成 urllib 可用的 http://
     try:
         import json
-        cfg_path = os.path.join(BASE, "配置.json")
+        cfg_path = os.path.join(BASE, "运行环境", "配置.json")
         if os.path.isfile(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 custom = (json.load(f).get("proxy") or "").strip()

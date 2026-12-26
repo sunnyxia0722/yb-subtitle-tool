@@ -20,6 +20,7 @@ ESSENTIAL_KEYS = ("SID", "HSID", "SSID", "APISID", "SAPISID")
 CHECK_URL = "https://www.youtube.com/robots.txt"
 PROXY_PORTS = (10808, 7890, 10809, 1080, 2080, 1087, 20808)
 TEST_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+BILI_NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 BAD_COOKIE_MARKS = ("cookies are no longer valid", "login_required", "sign in to confirm",
                     "please sign in", "cookie has expired", "invalid cookie",
                     "requested format is not available")
@@ -280,10 +281,10 @@ def _system_proxy():
 
 
 def resolve_proxy(config_file=None):
-    """取包内「配置.json」手填代理 → 系统代理 → 自动探测本机常见端口。"""
+    """取包内「运行环境\\配置.json」手填代理 → 系统代理 → 自动探测本机常见端口。"""
     if config_file is None:
         config_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                   "配置.json")
+                                   "运行环境", "配置.json")
     try:
         if os.path.isfile(config_file):
             with open(config_file, "r", encoding="utf-8") as f:
@@ -389,3 +390,53 @@ def test_cookie_live(cookie_path, timeout=25):
             return "ok", "测试通过：Cookie 有效（已正常访问 YouTube：%s）" % title[:40]
     last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "")
     return "bad", "Cookie 可能已失效：%s" % (last[:120] if last else "无响应")
+
+
+def test_bili_cookie_live(cookie_path, timeout=12):
+    """用 B站 x/web-interface/nav 真实请求验证 SESSDATA 是否仍被接受。
+
+    返回 (等级, 中文说明)，等级：ok / bad / net；B站国内直连，不走代理。
+    """
+    if not cookie_path or not os.path.isfile(cookie_path):
+        return "bad", "没有可测试的 B站 Cookie 文件。"
+    try:
+        with open(cookie_path, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(65536)
+    except Exception as e:
+        return "bad", "无法读取 B站 Cookie 文件：%s" % str(e)[:80]
+    sess = ""
+    for ln in head.splitlines():
+        if ln.startswith("#") or not ln.strip():
+            continue
+        cols = ln.split("\t")
+        if len(cols) >= 7 and cols[5].strip() == "SESSDATA":
+            sess = cols[6].strip()
+            break
+    if not sess:
+        return "bad", "B站 Cookie 里没有 SESSDATA，请去已登录的 B站页面重新导出。"
+
+    req = urllib.request.Request(
+        BILI_NAV_URL,
+        headers={
+            "Cookie": "SESSDATA=" + sess,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Referer": "https://www.bilibili.com/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError) as e:
+        return "net", "无法连接 B站（%s），请检查网络后重试。" % str(e)[:80]
+    except Exception as e:
+        return "net", "验证出错：%s" % str(e)[:100]
+    code = data.get("code")
+    inner = data.get("data") or {}
+    if code == 0 and inner.get("isLogin"):
+        uname = inner.get("uname") or ""
+        return "ok", "测试通过：B站 Cookie 有效%s" % ("（账号：%s）" % uname if uname else "")
+    if code == 0 or code == -101:
+        return "bad", "B站 未认出登录态（SESSDATA 可能已失效），请重新导出 Cookie。"
+    return "bad", "B站 验证返回异常（code=%s：%s），请重新导出 Cookie。" % (
+        code, data.get("message", ""))

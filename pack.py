@@ -23,21 +23,22 @@ SHA_FILE = os.path.join(DIST, "SHA256SUMS.txt")
 # 整段排除的目录（相对 SRC）
 EXCLUDE_DIRS = {
     "输出", "日志", "模型缓存", "运行环境", "__pycache__",
-    "音频",  # 兼容旧版本遗留的顶层音频文件夹，一并排除，不再打进包
+    "音频",  # 不打包用户已下载的音频，只保留空目录项
 }
 # 精确排除的文件（相对 SRC，用 / 分隔）：个人代理配置不进分发包
-EXCLUDE_FILES = {"配置.json"}
+EXCLUDE_FILES = {"配置.json", "README.md"}   # 仅排除根目录：个人配置不进包，技术文档只随 core/ 发布
 # 文件名匹配即排除（不分目录）：任意平台真实 Cookie、临时中间文件
 EXCLUDE_PATTERNS = (
     "_cookies.txt", "www.bilibili.com_cookies", "www.youtube.com_cookies",
     ".agent_harnesses.json",
 )
 # 这些“空壳”目录要在 zip 里保留（建目录项），方便解压后直接使用
-KEEP_EMPTY_DIRS = ("输出/", "日志/", "模型缓存/", "Cookie/")
+KEEP_EMPTY_DIRS = ("输出/", "音频/", "日志/", "模型缓存/", "Cookie/")
 # 已废弃的黑窗口入口/旧模块，不允许混入发行包（回归门禁）
 OBSOLETE_FILES = {
     "步骤1：输入链接.txt", "步骤2：一键抓字幕.bat", "备用步骤（前两步失败才用）.bat",
     "core/internal-cdp.py", "core/internal-clipboard.py", "打包.bat",
+    "启动 YB Scribe.bat", "internal-gui.py", "internal-catalog.py",  # 根目录只允许核心文件都在 core/ 内
 }
 
 
