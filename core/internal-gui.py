@@ -742,37 +742,39 @@ class App:
         top.transient(self.root)
         W, H_COLLAPSED, H_EXPANDED = 480, 390, 712
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - W) // 2)
-        x = max(0, min(x, max(0, sw - W)))
-        # 以展开后的中心为锚点：动画期间中心不动、上下对称自然撑开，避免窗口跳动
-        base_y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - H_EXPANDED) // 2)
-        base_y = max(4, min(base_y, max(4, sh - H_EXPANDED - 4)))
-        top.geometry("%dx%d+%d+%d" % (W, H_COLLAPSED, x,
-                                      base_y + (H_EXPANDED - H_COLLAPSED) // 2))
+        # 收起/展开都与主窗口居中对齐，并把展开后的整体夹在屏幕内；动画期间中心恒定
+        center_x = self.root.winfo_rootx() + self.root.winfo_width() // 2
+        center_y = self.root.winfo_rooty() + self.root.winfo_height() // 2
+        x = max(0, min(center_x - W // 2, max(0, sw - W)))
+        half = H_EXPANDED // 2
+        center_y = max(half + 4, min(center_y, sh - half - 4))
+
+        def geom(h):
+            return "%dx%d+%d+%d" % (W, h, x, center_y - h // 2)
+
+        top.geometry(geom(H_COLLAPSED))
 
         def animate_to(target, on_done=None):
-            """ease-out cubic，约 0.19 秒：起步顺、收尾柔、无回弹，不打断快速连点。"""
+            """时间驱动 ease-out cubic（200ms）：慢帧直接追上进度，不堆积、不拖长。"""
             try:
                 top.after_cancel(getattr(top, "_about_anim", None))
             except Exception:
                 pass
             start = max(80, top.winfo_height())
             if abs(target - start) < 2:
-                top.geometry("%dx%d+%d+%d" % (W, target, x, base_y + (H_EXPANDED - target) // 2))
+                top.geometry(geom(target))
                 if on_done:
                     on_done()
                 return
-            steps = 12  # 12 帧 × 16ms ≈ 192ms
-            idx = [0]
+            t0 = time.perf_counter()
+            dur = 0.20
 
             def frame():
-                idx[0] += 1
-                t = idx[0] / steps
+                t = min(1.0, (time.perf_counter() - t0) / dur)
                 eased = 1.0 - (1.0 - t) ** 3
                 h = int(round(start + (target - start) * eased))
-                yy = base_y + (H_EXPANDED - h) // 2
-                top.geometry("%dx%d+%d+%d" % (W, h, x, yy))
-                if idx[0] < steps:
+                top.geometry(geom(h))
+                if t < 1.0:
                     top._about_anim = top.after(16, frame)
                 elif on_done:
                     on_done()
@@ -855,41 +857,35 @@ class App:
         tk.Label(outer, text="软件永久免费、无广告；赞助完全自愿，不解锁任何功能。\n赞助也不换取技术支持承诺。",
                  font=(FONT, 9), bg=C["card"], fg=C["muted"], justify="left").pack(anchor="w", pady=(6, 0))
 
+        # 收款码内容预先建好、图片预先解码：点击只做 pack + 高度动画，
+        # 避免动画途中解码 PNG / 新建控件阻塞 Tk 单线程事件循环
         qr_area = tk.Frame(outer, bg=C["card"])
-        qr_area.pack(fill="x", pady=(0, 8))
+        row = tk.Frame(qr_area, bg=C["card"])
+        row.pack(anchor="w", pady=(10, 0))
+        for fn in ("支持作者_支付宝.png", "支持作者_微信.png"):
+            path = os.path.join(ASSETS_DIR, fn)
+            if not os.path.isfile(path):
+                continue
+            try:
+                photo = tk.PhotoImage(file=path)
+                top._photos.append(photo)
+                tk.Label(row, image=photo, bg=C["card"], bd=0).pack(side="left", padx=(0, 10))
+            except Exception:
+                pass
+        tk.Label(row, text="支付宝扫一扫\n金额随意\n\n换码只需替换\n资源目录里的图片",
+                 font=(FONT, 9), bg=C["card"], fg=C["muted"],
+                 justify="left").pack(side="left", anchor="n")
         state = {"open": False}
-
-        def clear_qr():
-            for w in qr_area.winfo_children():
-                w.destroy()
-            top._photos = [p for p in top._photos if not getattr(p, "_is_qr", False)]
 
         def toggle_qr():
             state["open"] = not state["open"]
             if state["open"]:
-                clear_qr()
-                row = tk.Frame(qr_area, bg=C["card"])
-                row.pack(anchor="w", pady=(10, 0))
-                # 有微信码就并排显示，没有就只显示支付宝；以后换码只替换图片文件
-                for fn in ("支持作者_支付宝.png", "支持作者_微信.png"):
-                    path = os.path.join(ASSETS_DIR, fn)
-                    if not os.path.isfile(path):
-                        continue
-                    try:
-                        photo = tk.PhotoImage(file=path)
-                        photo._is_qr = True
-                        top._photos.append(photo)
-                        tk.Label(row, image=photo, bg=C["card"], bd=0).pack(side="left", padx=(0, 10))
-                    except Exception:
-                        pass
-                tk.Label(row, text="支付宝扫一扫\n金额随意\n\n换码只需替换\n资源目录里的图片",
-                         font=(FONT, 9), bg=C["card"], fg=C["muted"],
-                         justify="left").pack(side="left", anchor="n")
+                qr_area.pack(fill="x", pady=(0, 8))
                 toggle.configure(text="收起收款码")
                 animate_to(H_EXPANDED)
             else:
                 toggle.configure(text="展开收款码")
-                animate_to(H_COLLAPSED, on_done=clear_qr)
+                animate_to(H_COLLAPSED, on_done=lambda: qr_area.pack_forget())
 
         top.grab_set()
         top.focus_set()
