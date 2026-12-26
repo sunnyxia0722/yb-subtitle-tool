@@ -15,7 +15,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "字幕工具-绿色版")   # 仓库旁的绿色版文件夹
 DIST = os.path.join(HERE, "dist")
-VERSION = "1.1.0"                                             # 发版时与扩展 manifest.json 同步
+VERSION = "1.2.0"                                             # 发版版本号（扩展 manifest 独立版本，不改）
 TOP_DIR = "字幕工具-绿色版"                                     # zip 内顶层目录：保持与旧版一致，覆盖解压无需重装扩展
 OUT_ZIP = os.path.join(DIST, "YB-Scribe-v%s-win64-portable.zip" % VERSION)
 SHA_FILE = os.path.join(DIST, "SHA256SUMS.txt")
