@@ -299,7 +299,7 @@ def _on_click_wheel(event):
         if entry and entry[2]:
             found = entry[0]
             break
-        node = node.master
+        node = getattr(node, "master", None)
     ACTIVE_INNER_WHEEL = found
 
 
@@ -737,55 +737,83 @@ class App:
         top = tk.Toplevel(self.root)
         self._about_win = top
         top.title("关于 YB Scribe")
-        top.configure(bg=C["card"])
-        top.resizable(False, False)
-        top.transient(self.root)
         W, H_COLLAPSED, H_EXPANDED = 480, 390, 712
+        TITLE_H = 30
+        TRANSPARENT = "#010203"  # 界面绝不会用到的色键，配合 -transparentcolor 做透明边框
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        # 顶部固定、只向下撑开：位置全程不动，避免 Windows 移动窗口时的位图滚动造成横条残影；
-        # 收起态与主窗口居中，展开后整体夹在屏幕内
         center_x = self.root.winfo_rootx() + self.root.winfo_width() // 2
         center_y = self.root.winfo_rooty() + self.root.winfo_height() // 2
         x = max(0, min(center_x - W // 2, max(0, sw - W)))
-        y = max(4, min(center_y - H_COLLAPSED // 2, max(4, sh - H_EXPANDED - 4)))
+        y = max(4, min(center_y - H_EXPANDED // 2, max(4, sh - H_EXPANDED - 4)))
 
-        def geom(h):
-            return "%dx%d+%d+%d" % (W, h, x, y)
+        # 窗口本体全程固定居中、零 move / 零 resize：展开动画只在内部移动卡片与透明遮罩，
+        # 从根源避开 Windows 移动窗口时的位图滚动横条；视觉仍是上下对称居中撑开
+        top.overrideredirect(True)
+        top.configure(bg=TRANSPARENT)
+        try:
+            top.attributes("-transparentcolor", TRANSPARENT)
+        except tk.TclError:
+            pass
+        top.geometry("%dx%d+%d+%d" % (W, H_EXPANDED, x, y))
+        top.protocol("WM_DELETE_WINDOW", lambda: self._about_close(top))
+        top.bind("<Escape>", lambda e: self._about_close(top))
+        top._photos = []
 
-        top.geometry(geom(H_COLLAPSED))
+        # 卡片（含自绘标题栏）固定为展开高度，随 pad 在固定窗口内上下对称露出
+        card = tk.Frame(top, bg=C["card"], width=W, height=H_EXPANDED)
+        card.pack_propagate(False)
+        bar = tk.Frame(card, bg=C["card"], height=TITLE_H)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        tk.Label(bar, text="关于 YB Scribe", font=(FONT, 9),
+                 bg=C["card"], fg=C["muted"], anchor="w").pack(side="left", padx=(14, 0))
+        close_lb = tk.Label(bar, text="×", font=(FONT, 13), bg=C["card"],
+                            fg=C["muted"], cursor="hand2", width=3)
+        close_lb.pack(side="right")
+        close_lb.bind("<Button-1>", lambda e: self._about_close(top))
+        close_lb.bind("<Enter>", lambda e: close_lb.configure(fg=C["text"]))
+        close_lb.bind("<Leave>", lambda e: close_lb.configure(fg=C["muted"]))
+        tk.Frame(bar, bg=C["border"], height=1).pack(side="bottom", fill="x")
+        # 内容区固定为展开后的完整高度，动画期间子控件零重排
+        outer = tk.Frame(card, bg=C["card"], padx=24, pady=18,
+                         height=H_EXPANDED - TITLE_H)
+        outer.pack(fill="x")
+        outer.pack_propagate(False)
+        mask_bottom = tk.Frame(top, bg=TRANSPARENT)
+        reveal = {"h": H_COLLAPSED}
+
+        def set_reveal(h):
+            h = max(TITLE_H + 40, min(H_EXPANDED, int(h)))
+            pad = max(0, (H_EXPANDED - h) // 2)
+            card.place(x=0, y=pad)
+            mask_bottom.place(x=0, y=pad + h, relwidth=1, height=max(0, H_EXPANDED - pad - h))
+            reveal["h"] = h
 
         def animate_to(target, on_done=None):
-            """时间驱动 ease-out cubic（200ms）：慢帧直接追上进度，不堆积、不拖长。"""
+            """时间驱动 cubic ease-in-out（0.8s）：起步柔、中段顺、收尾稳，慢帧直接追上进度。"""
             try:
                 top.after_cancel(getattr(top, "_about_anim", None))
             except Exception:
                 pass
-            start = max(80, top.winfo_height())
+            start = reveal["h"]
             if abs(target - start) < 2:
-                top.geometry(geom(target))
+                set_reveal(target)
                 if on_done:
                     on_done()
                 return
             t0 = time.perf_counter()
-            dur = 0.20
+            dur = 0.80
 
             def frame():
                 t = min(1.0, (time.perf_counter() - t0) / dur)
-                eased = 1.0 - (1.0 - t) ** 3
-                h = int(round(start + (target - start) * eased))
-                top.geometry(geom(h))
+                eased = 4 * t ** 3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
+                set_reveal(start + (target - start) * eased)
                 if t < 1.0:
                     top._about_anim = top.after(16, frame)
                 elif on_done:
                     on_done()
 
             top._about_anim = top.after(16, frame)
-        top.protocol("WM_DELETE_WINDOW", lambda: self._about_close(top))
-        top._photos = []
-        # 内容区固定为展开后的完整高度：窗口只做裁切露出，动画期间子控件零重排、零撕裂
-        outer = tk.Frame(top, bg=C["card"], padx=24, pady=18, height=H_EXPANDED)
-        outer.pack(fill="x")
-        outer.pack_propagate(False)
 
         head = tk.Frame(outer, bg=C["card"])
         head.pack(fill="x")
@@ -887,6 +915,7 @@ class App:
             toggle.configure(text="收起收款码" if state["open"] else "展开收款码")
             animate_to(H_EXPANDED if state["open"] else H_COLLAPSED)
 
+        set_reveal(H_COLLAPSED)
         top.grab_set()
         top.focus_set()
 
