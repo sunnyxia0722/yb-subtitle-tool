@@ -70,6 +70,7 @@ A：SenseVoice 支持中 / 英 / 日 / 韩 / 粤，自动判语言；口音重�
 ├── 使用说明.txt              小白图文流程
 ├── 扩展/                     MV3 登录态同步扩展
 ├── core/                     桌面界面与抓取/转写引擎（含 README.md 技术说明）
+├── 资源/                     关于窗口头像与支持作者收款码
 ├── runtime/                  内置 Python、Node、yt-dlp、识别库
 ├── Cookie/                   手动导入的 cookies.txt（一般由软件管理）
 ├── 模型缓存/                 首次下载的 SenseVoice 识别模型
@@ -96,6 +97,15 @@ A：SenseVoice 支持中 / 英 / 日 / 韩 / 粤，自动判语言；口音重�
 - 受 DRM 保护、会员专属、私密或已删除的视频无法获取字幕或音频。
 - 出口 IP 被 YouTube 风控时直抓字幕会失败，只能靠音频转写或换网络。
 - 未做代码签名，首次运行可能出现 SmartScreen 提示，选择「仍要运行」即可；可用 Release 附带的 `SHA256SUMS.txt` 核对下载包（PowerShell：`Get-FileHash <zip文件路径> -Algorithm SHA256`）。
+
+## 联系与支持作者
+
+点软件左侧栏底部「关于 / 支持作者」可查看作者信息、个人网站（https://6014590.xyz）、
+邮箱（6014590@qq.com）和 [GitHub Releases](https://github.com/sunnyxia0722/yb-subtitle-tool/releases) 更新入口，
+并可自愿展开支付宝收款码。
+
+软件永久免费、无广告；赞助完全自愿，不解锁任何功能，也不换取技术支持承诺。
+换收款码只需替换 `资源/支持作者_支付宝.png`；若放入 `资源/支持作者_微信.png`，关于窗口会自动并排显示。
 
 ## 授权
 

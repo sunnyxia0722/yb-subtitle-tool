@@ -70,6 +70,11 @@ LYRIC_LINKS = [
 COOKIE_EXT_URL = "https://chromewebstore.google.com/search/Get%20cookies.txt%20LOCALLY"
 BROWSER_CHOICES = [("Chrome", "chrome"), ("Edge", "edge"),
                    ("Firefox", "firefox"), ("Brave", "brave")]
+# 「关于 / 支持作者」入口：联系方式与自愿支持，不接任何支付接口、不写密钥
+ASSETS_DIR = os.path.join(BASE, "资源")
+ABOUT_SITE = "https://6014590.xyz"
+ABOUT_EMAIL = "6014590@qq.com"
+ABOUT_GITHUB = "https://github.com/sunnyxia0722/yb-subtitle-tool/releases"
 
 C = {
     "bg": "#F4F6FB", "sidebar": "#1E293B", "side_text": "#CBD5E1",
@@ -152,13 +157,239 @@ def play_audio_file(path):
         pass
 
 
+WHEEL_TARGETS = {}      # widget -> (真正要滚动的控件, "units"|"viewport", gated)
+PAGE_WHEEL_FALLBACK = {}  # 页面 Frame -> 页面主滚动 Canvas（鼠标在空白/侧栏也滚主页面）
+ACTIVE_INNER_WHEEL = None  # 用户点击过的最内层滚动控件；仅点击后才独占滚轮
+
+
+def _parent_bg(parent):
+    try:
+        return parent.cget("bg")
+    except Exception:
+        return C["bg"]
+
+
+class FlatScrollbar(tk.Canvas):
+    """统一风格的竖向滚动条：14px 贴右边、深蓝灰圆角滑块 + 主色轨道，支持拖动/点槽翻页/滚轮。
+
+    直接兼容 yscrollcommand=sb.set 与 command=yview，替换所有系统默认细滚动条。
+    """
+    WIDTH = 14
+
+    def __init__(self, parent, command, bg=None, trough="#2563EB",
+                 thumb="#1E293B", hover="#0F172A"):
+        super().__init__(parent, width=self.WIDTH, bd=0, highlightthickness=0,
+                         bg=bg if bg is not None else _parent_bg(parent))
+        self._cmd = command
+        self._first, self._last = 0.0, 1.0
+        self._drag = None
+        self._hover = False
+        self._trough, self._thumb, self._hover_clr = trough, thumb, hover
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._motion)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+
+    def set(self, first, last):
+        self._first, self._last = float(first), float(last)
+        self._redraw()
+
+    def _geom(self):
+        h = self.winfo_height()
+        span = max(0.0, min(1.0, self._last - self._first))
+        if h < 16 or span >= 0.999:
+            return None
+        avail = h - 4
+        th_len = max(30, min(avail, int(avail * span)))
+        y0 = 2 + int((avail - th_len) * (self._first / max(1e-6, 1.0 - span)))
+        return y0, y0 + th_len, span
+
+    def _pill(self, y0, y1, color):
+        x0, x1 = 2, self.WIDTH  # 右侧贴齐窗口边，左侧留 2px 呼吸
+        r = (x1 - x0) // 2
+        if y1 - y0 <= 2 * r:
+            self.create_oval(x0, y0, x1, y1, fill=color, outline="")
+        else:
+            self.create_rectangle(x0, y0 + r, x1, y1 - r, fill=color, outline="")
+            self.create_oval(x0, y0, x1, y0 + 2 * r, fill=color, outline="")
+            self.create_oval(x0, y1 - 2 * r, x1, y1, fill=color, outline="")
+
+    def _redraw(self):
+        self.delete("all")
+        h = self.winfo_height()
+        if h < 16:
+            return
+        self._pill(0, h, self._trough)
+        g = self._geom()
+        if g:
+            y0, y1, _ = g
+            self._pill(y0, y1, self._hover_clr if (self._hover or self._drag) else self._thumb)
+
+    def _press(self, e):
+        g = self._geom()
+        if g and g[0] <= e.y <= g[1]:
+            self._drag = (e.y - g[0], g[1] - g[0])
+            self._redraw()
+        elif g:
+            self._cmd("scroll", 1 if e.y > (g[0] + g[1]) / 2 else -1, "pages")
+
+    def _motion(self, e):
+        if not self._drag:
+            return
+        off, th_len = self._drag
+        avail = max(1, self.winfo_height() - 4)
+        span = self._last - self._first
+        frac = max(0.0, min(1.0, (e.y - off - 2) / max(1, avail - th_len)))
+        self._cmd("moveto", frac * max(0.0, 1.0 - span))
+
+    def _release(self, e):
+        self._drag = None
+        self._redraw()
+
+    def _set_hover(self, on):
+        self._hover = on
+        self._redraw()
+
+
+def register_wheel(widget, mode="units", target=None, gated=False):
+    """把 widget（及其上滚轮事件）路由到 target 的 yview_scroll。
+
+    mode="units"：Text/Treeview，每格滚 3 行；
+    mode="viewport"：Canvas，每格滚 1 个视口单位（Tk Canvas 的 units 约为视口 1/10）。
+    gated=True：嵌在页面里的子滚动区，只有用户点击进去后才独占滚轮；
+    否则光是鼠标停在文本框上就会吞掉滚轮，外层主页面反倒滚不动。
+    """
+    WHEEL_TARGETS[widget] = (target or widget, mode, gated)
+    widget.bind("<MouseWheel>", _on_mousewheel, add="+")
+    widget.bind("<Button-4>", _on_mousewheel, add="+")
+    widget.bind("<Button-5>", _on_mousewheel, add="+")
+
+
+def install_wheel_router(root):
+    """全局滚轮/点击路由：指针所在控件沿父链命中滚动区，空白处兜底滚当前页。"""
+    root.bind_all("<MouseWheel>", _on_mousewheel, add="+")
+    root.bind_all("<Button-4>", _on_mousewheel, add="+")
+    root.bind_all("<Button-5>", _on_mousewheel, add="+")
+    root.bind_all("<Button-1>", _on_click_wheel, add="+")
+
+
+def _on_click_wheel(event):
+    """点击时记录被点中的子滚动区；点到别处即释放，滚轮回归通用页面滚动。"""
+    global ACTIVE_INNER_WHEEL
+    w = event.widget
+    try:
+        hit = w.winfo_toplevel().winfo_containing(event.x_root, event.y_root)
+        if hit is not None:
+            w = hit
+    except Exception:
+        pass
+    found = None
+    node = w
+    while node is not None:
+        entry = WHEEL_TARGETS.get(node)
+        if entry and entry[2]:
+            found = entry[0]
+            break
+        node = node.master
+    ACTIVE_INNER_WHEEL = found
+
+
+def _can_scroll(tgt):
+    """控件本身没有可滚内容时，不吞掉滚轮，交还外层页面。"""
+    try:
+        first, last = tgt.yview()
+        return (last - first) > 1e-4
+    except Exception:
+        return True
+
+
+def _fallback_wheel_target(widget):
+    """鼠标在侧栏、留白或无滚动区处时，滚当前可见页面的主容器。"""
+    top = widget.winfo_toplevel()
+    for page, cv in PAGE_WHEEL_FALLBACK.items():
+        if cv.winfo_toplevel() is top and cv.winfo_ismapped():
+            try:
+                if page.winfo_ismapped():
+                    return cv, "viewport"
+            except Exception:
+                return cv, "viewport"
+    for w, entry in WHEEL_TARGETS.items():
+        if not entry[2] and w.winfo_toplevel() is top and w.winfo_ismapped():
+            return entry[0], entry[1]
+    return None
+
+
+def _on_mousewheel(event):
+    w = event.widget
+    try:
+        hit = w.winfo_toplevel().winfo_containing(event.x_root, event.y_root)
+    except Exception:
+        hit = None
+    if hit is not None:
+        w = hit
+    chosen = None
+    node = w
+    while node is not None:
+        entry = WHEEL_TARGETS.get(node)
+        if entry:
+            tgt, mode, gated = entry
+            if not gated:
+                chosen = (tgt, mode)
+                break
+            # 子滚动区：只在点击过 / 有焦点且有溢出内容时才接管滚轮
+            if tgt is ACTIVE_INNER_WHEEL or _focus_is_within(tgt):
+                if _can_scroll(tgt):
+                    chosen = (tgt, mode)
+                    break
+        node = node.master
+    if chosen is None:
+        chosen = _fallback_wheel_target(w)
+    if chosen is None:
+        return None
+    tgt, mode = chosen
+    mult = 1 if mode == "viewport" else 3
+    if event.delta:
+        steps = int(event.delta / 120) * mult
+        if steps == 0:
+            steps = mult if event.delta > 0 else -mult
+    else:
+        steps = (-1 if event.num == 4 else 1) * mult
+    tgt.yview_scroll(-steps, "units")
+    return "break"
+
+
+def _focus_is_within(tgt):
+    """Tk 键盘焦点是否落在 tgt（或其子控件）里。"""
+    try:
+        f = tgt.winfo_toplevel().focus_get()
+    except Exception:
+        return False
+    node = f
+    while node is not None:
+        if node is tgt:
+            return True
+        node = node.master
+    return False
+
+
+def attach_scrollbar(target, parent, side="right", mode="units", gated=False, **kw):
+    """给任意可滚动控件挂上统一风格滚动条 + 鼠标滚轮。"""
+    sb = FlatScrollbar(parent, target.yview, **kw)
+    target.configure(yscrollcommand=sb.set)
+    sb.pack(side=side, fill="y")
+    register_wheel(target, mode, gated=gated)
+    register_wheel(sb, mode, target)
+    return sb
+
+
 def scrollable(parent):
     """给页面套一个竖向滚动容器，小屏幕也放得下多张卡片。"""
     cv = tk.Canvas(parent, bg=C["bg"], highlightthickness=0, bd=0)
-    sb = tk.Scrollbar(parent, command=cv.yview, width=10)
-    cv.configure(yscrollcommand=sb.set)
-    sb.pack(side="right", fill="y")
+    attach_scrollbar(cv, parent, mode="viewport")
     cv.pack(side="left", fill="both", expand=True)
+    PAGE_WHEEL_FALLBACK[parent] = cv
     inner = tk.Frame(cv, bg=C["bg"])
     win = cv.create_window((0, 0), window=inner, anchor="nw")
     inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
@@ -357,6 +588,7 @@ class App:
         self.current_page = "抓字幕"
         self.last_result = None
         self.pages = {}
+        install_wheel_router(root)    # 全软件统一鼠标滚轮路由（按指针位置命中滚动区）
         self.q = queue.Queue()        # 后台线程 → 主线程，所有 tkinter 操作只在主线程做
 
         # 队列完全由主线程维护；后台线程只回传单条执行结果
@@ -435,8 +667,19 @@ class App:
                 w.bind("<Button-1>", lambda e, k=key: self.show_page(k))
             self.nav[key] = (f, lb)
 
+        about = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=30)
+        about.pack(side="bottom", fill="x", padx=12)
+        about.pack_propagate(False)
+        about_lb = tk.Label(about, text="○  关于 / 支持作者", font=(FONT, 9),
+                            bg=C["sidebar"], fg="#94A3B8", anchor="w")
+        about_lb.pack(fill="both", padx=14)
+        for w in (about, about_lb):
+            w.bind("<Button-1>", lambda e: self.show_about())
+            w.bind("<Enter>", lambda e, b=about_lb: b.configure(fg="#FFFFFF"))
+            w.bind("<Leave>", lambda e, b=about_lb: b.configure(fg="#94A3B8"))
+
         tk.Label(side, text="绿色解压版 · 数据全在包内", font=(FONT, 8),
-                 bg=C["sidebar"], fg="#64748B").pack(side="bottom", pady=16, anchor="w", padx=20)
+                 bg=C["sidebar"], fg="#64748B").pack(side="bottom", pady=14, anchor="w", padx=20)
 
         self.content = tk.Frame(self.root, bg=C["bg"])
         self.content.pack(side="right", fill="both", expand=True)
@@ -451,7 +694,7 @@ class App:
             lb.configure(bg=C["side_active"] if on else C["sidebar"],
                          fg="#FFFFFF" if on else C["side_text"],
                          font=(FONT, 10, "bold" if on else "normal"))
-        self.pages[key].pack(fill="both", expand=True, padx=24, pady=20)
+        self.pages[key].pack(fill="both", expand=True, padx=(24, 0), pady=20)
         if key == "抓字幕":
             self._sync_mode_from_state()
         elif key == "Cookie":
@@ -461,6 +704,151 @@ class App:
             self._auto_fix_catalog_titles()
         elif key == "设置":
             self.refresh_settings()
+
+    # ---------- 关于 / 支持作者（侧栏底部入口，不弹启动窗） ----------
+    def _about_close(self, top):
+        try:
+            top.grab_release()
+        except Exception:
+            pass
+        top.destroy()
+        self._about_win = None
+
+    def show_about(self):
+        """头像 + 联系方式 + 自愿支持；收款码默认收起，点击才展开，不打扰主流程。"""
+        old = getattr(self, "_about_win", None)
+        if old is not None:
+            try:
+                old.lift()
+                return
+            except tk.TclError:
+                self._about_win = None
+        top = tk.Toplevel(self.root)
+        self._about_win = top
+        top.title("关于 YB Scribe")
+        top.configure(bg=C["card"])
+        top.resizable(False, False)
+        top.transient(self.root)
+        W, H_COLLAPSED, H_EXPANDED = 480, 390, 712
+
+        def place_center(h):
+            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - W) // 2)
+            y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - h) // 2)
+            top.geometry("%dx%d+%d+%d" % (W, h, x, y))
+
+        place_center(H_COLLAPSED)
+        top.protocol("WM_DELETE_WINDOW", lambda: self._about_close(top))
+        top._photos = []
+        outer = tk.Frame(top, bg=C["card"], padx=24, pady=18)
+        outer.pack(fill="both", expand=True)
+
+        head = tk.Frame(outer, bg=C["card"])
+        head.pack(fill="x")
+        avatar = os.path.join(ASSETS_DIR, "胖布布头像.png")
+        if os.path.isfile(avatar):
+            try:
+                photo = tk.PhotoImage(file=avatar).subsample(2, 2)   # 192 -> 96
+                top._photos.append(photo)
+                tk.Label(head, image=photo, bg=C["card"], bd=0).pack(side="left", padx=(0, 14))
+            except Exception:
+                pass
+        info = tk.Frame(head, bg=C["card"])
+        info.pack(side="left", fill="x", expand=True)
+        tk.Label(info, text="SunnyXia · 勇气行动", font=(FONT, 14, "bold"),
+                 bg=C["card"], fg=C["text"]).pack(anchor="w")
+        tk.Label(info, text="现实就是真理，省钱就是赚钱", font=(FONT, 9),
+                 bg=C["card"], fg=C["muted"]).pack(anchor="w", pady=(3, 0))
+        tk.Label(info, text="YB Scribe v1.2.0 · 免费绿色版", font=(FONT, 9),
+                 bg=C["card"], fg=C["muted"]).pack(anchor="w", pady=(2, 0))
+
+        tk.Frame(outer, bg=C["border"], height=1).pack(fill="x", pady=(14, 8))
+
+        tip = tk.Label(outer, text="", font=(FONT, 9), bg=C["card"], fg=C["ok"])
+        def set_tip(msg):
+            tip.configure(text=msg)
+            try:
+                top.after_cancel(getattr(top, "_tip_job", None))
+            except Exception:
+                pass
+            top._tip_job = top.after(2500, lambda: tip.configure(text=""))
+
+        def link_row(name, value, action):
+            row = tk.Frame(outer, bg=C["card"])
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=name, font=(FONT, 10), bg=C["card"], fg=C["muted"]).pack(side="left")
+            lb = tk.Label(row, text=value, font=(FONT, 10), bg=C["card"],
+                          fg=C["primary"], cursor="hand2")
+            lb.pack(side="right")
+            lb.bind("<Button-1>", lambda e, fn=action: fn())
+            lb.bind("<Enter>", lambda e, w=lb: w.configure(fg=C["primary_hover"]))
+            lb.bind("<Leave>", lambda e, w=lb: w.configure(fg=C["primary"]))
+
+        def open_url(url):
+            try:
+                webbrowser.open(url)
+            except Exception:
+                set_tip("打开失败，请手动复制上方地址")
+
+        def copy_email():
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(ABOUT_EMAIL)
+                self.root.update()
+                set_tip("邮箱已复制到剪贴板：" + ABOUT_EMAIL)
+            except Exception:
+                set_tip(ABOUT_EMAIL)
+
+        link_row("个人网站", ABOUT_SITE, lambda: open_url(ABOUT_SITE))
+        link_row("联系邮箱（点击复制）", ABOUT_EMAIL, copy_email)
+        link_row("GitHub 更新 / 反馈", "Releases 页面 ↗", lambda: open_url(ABOUT_GITHUB))
+        tip.pack(anchor="e", pady=(4, 0))
+
+        tk.Frame(outer, bg=C["border"], height=1).pack(fill="x", pady=(12, 10))
+
+        sp = tk.Frame(outer, bg=C["card"])
+        sp.pack(fill="x")
+        tk.Label(sp, text="支持作者", font=(FONT, 11, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+        toggle = btn(sp, "显示收款码", None, primary=False, small=True)
+        toggle.configure(command=lambda: toggle_qr())
+        toggle.pack(side="right")
+        tk.Label(outer, text="软件永久免费、无广告；赞助完全自愿，不解锁任何功能。\n赞助也不换取技术支持承诺。",
+                 font=(FONT, 9), bg=C["card"], fg=C["muted"], justify="left").pack(anchor="w", pady=(6, 0))
+
+        qr_area = tk.Frame(outer, bg=C["card"])
+        qr_area.pack(fill="x", pady=(0, 8))
+        state = {"open": False}
+
+        def toggle_qr():
+            state["open"] = not state["open"]
+            for w in qr_area.winfo_children():
+                w.destroy()
+            top._photos = [p for p in top._photos if not getattr(p, "_is_qr", False)]
+            if state["open"]:
+                row = tk.Frame(qr_area, bg=C["card"])
+                row.pack(anchor="w", pady=(10, 0))
+                # 有微信码就并排显示，没有就只显示支付宝；以后换码只替换图片文件
+                for fn in ("支持作者_支付宝.png", "支持作者_微信.png"):
+                    path = os.path.join(ASSETS_DIR, fn)
+                    if not os.path.isfile(path):
+                        continue
+                    try:
+                        photo = tk.PhotoImage(file=path)
+                        photo._is_qr = True
+                        top._photos.append(photo)
+                        tk.Label(row, image=photo, bg=C["card"], bd=0).pack(side="left", padx=(0, 10))
+                    except Exception:
+                        pass
+                tk.Label(row, text="支付宝扫一扫\n金额随意\n\n换码只需替换\n资源目录里的图片",
+                         font=(FONT, 9), bg=C["card"], fg=C["muted"],
+                         justify="left").pack(side="left", anchor="n")
+                toggle.configure(text="收起收款码")
+                place_center(H_EXPANDED)
+            else:
+                toggle.configure(text="显示收款码")
+                place_center(H_COLLAPSED)
+
+        top.grab_set()
+        top.focus_set()
 
     def _page(self, key):
         f = tk.Frame(self.content, bg=C["bg"])
@@ -490,9 +878,7 @@ class App:
                                   fg=C["text"], wrap="word", highlightthickness=1,
                                   highlightbackground=C["border"])
         self.link_input.pack(side="left", fill="x", expand=True, ipady=4)
-        sb = tk.Scrollbar(ir, command=self.link_input.yview, width=10)
-        self.link_input.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        attach_scrollbar(self.link_input, ir, bg="#F8FAFC", gated=True)
         self.link_input.bind("<Control-Return>", lambda e: self.on_start())
 
         # 状态徽章 + 提示
@@ -555,9 +941,7 @@ class App:
         lf.pack(fill="x", pady=(10, 0))
         canvas = tk.Canvas(lf, height=110, bg="#F8FAFC", highlightthickness=0, bd=0)
         self.queue_canvas = canvas
-        qsb = tk.Scrollbar(lf, command=canvas.yview, width=10)
-        canvas.configure(yscrollcommand=qsb.set)
-        qsb.pack(side="right", fill="y")
+        attach_scrollbar(canvas, lf, mode="viewport", bg="#F8FAFC", gated=True)
         canvas.pack(side="left", fill="x", expand=True)
         self.queue_rows = tk.Frame(canvas, bg="#F8FAFC")
         win = canvas.create_window((0, 0), window=self.queue_rows, anchor="nw")
@@ -1663,9 +2047,7 @@ class App:
         t = tk.Text(body, font=(FONT, 10), relief="flat", bg="#FFFFFF", fg=C["text"],
                     wrap="word", state="disabled", highlightthickness=1,
                     highlightbackground=C["border"])
-        sb = tk.Scrollbar(body, command=t.yview, width=10)
-        t.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        attach_scrollbar(t, body, bg="#FFFFFF")
         t.pack(side="left", fill="both", expand=True, padx=10, pady=10)
         t.configure(state="normal")
         t.insert("1.0", txt)
@@ -1765,9 +2147,7 @@ class App:
         self.log = tk.Text(lf2, height=18, bg=C["log_bg"], fg=C["log_fg"], font=("Consolas", 9),
                            relief="flat", bd=0, wrap="word", state="disabled",
                            insertbackground=C["log_fg"])
-        sb2 = tk.Scrollbar(lf2, command=self.log.yview, width=10)
-        self.log.configure(yscrollcommand=sb2.set)
-        sb2.pack(side="right", fill="y")
+        attach_scrollbar(self.log, lf2, bg=C["log_bg"])
         self.log.pack(side="left", fill="both", expand=True, padx=10, pady=8)
 
     def _toggle_log_window(self):
@@ -2079,9 +2459,7 @@ class App:
         self.cookie_text = tk.Text(c2, height=4, font=("Consolas", 9), relief="flat", bg="#F8FAFC",
                                    fg=C["text"], wrap="none", highlightthickness=1,
                                    highlightbackground=C["border"])
-        sb = tk.Scrollbar(c2, command=self.cookie_text.yview, width=10)
-        self.cookie_text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
+        attach_scrollbar(self.cookie_text, c2, bg="#F8FAFC", gated=True)
         self.cookie_text.pack(fill="x")
         r2b = tk.Frame(c2, bg=C["card"])
         r2b.pack(fill="x", pady=(8, 0))
@@ -2755,9 +3133,7 @@ class App:
             self.catalog_tree.heading(col, text=text,
                                       command=lambda c=col: self._sort_catalog_by(c))
             self.catalog_tree.column(col, width=width, stretch=stretch, anchor="w")
-        tsb = ttk.Scrollbar(left, orient="vertical", command=self.catalog_tree.yview)
-        self.catalog_tree.configure(yscrollcommand=tsb.set)
-        tsb.pack(side="right", fill="y")
+        attach_scrollbar(self.catalog_tree, left, bg="#F8FAFC")
         self.catalog_tree.pack(side="left", fill="both", expand=True)
         self.catalog_tree.bind("<<TreeviewSelect>>", self._on_catalog_select)
         self.catalog_tree.bind("<Double-Button-1>", lambda e: self.open_selected_catalog())
@@ -2798,9 +3174,7 @@ class App:
         tframe.pack(fill="both", expand=True)
         self.catalog_text = tk.Text(tframe, font=(FONT, 9), relief="flat", bg="#FFFFFF", fg=C["text"],
                                     wrap="word", state="disabled", highlightthickness=0)
-        ct_sb = tk.Scrollbar(tframe, command=self.catalog_text.yview, width=10)
-        self.catalog_text.configure(yscrollcommand=ct_sb.set)
-        ct_sb.pack(side="right", fill="y")
+        attach_scrollbar(self.catalog_text, tframe, bg="#FFFFFF")
         self.catalog_text.pack(side="left", fill="both", expand=True, padx=10, pady=8)
 
         self.catalog_items = []

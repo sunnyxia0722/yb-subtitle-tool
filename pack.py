@@ -111,6 +111,10 @@ def main():
             "极简" if not bad_root else "多余的 " + str(bad_root)))
         if bad_cookie or bad_out or bad_cfg or bad_tmp or bad_old or bad_root:
             raise SystemExit("打包安全检查未通过，请检查排除清单后重新打包。")
+        missing_assets = [n for n in ("胖布布头像.png", "支持作者_支付宝.png")
+                          if TOP_DIR + "/资源/" + n not in names]
+        if missing_assets:
+            raise SystemExit("关于窗口素材缺失：" + str(missing_assets))
 
 
 if __name__ == "__main__":
