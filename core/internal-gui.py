@@ -678,7 +678,7 @@ class App:
         about.pack(side="bottom", fill="x", padx=12)
         about.pack_propagate(False)
         about_lb = tk.Label(about, text="○  关于", font=(FONT, 9),
-                            bg=C["sidebar"], fg="#94A3B8", anchor="w")
+                            bg=C["sidebar"], fg="#94A3B8", anchor="center")
         about_lb.pack(fill="both", padx=14)
         for w in (about, about_lb):
             w.bind("<Button-1>", lambda e: self.show_about())
@@ -742,15 +742,15 @@ class App:
         top.transient(self.root)
         W, H_COLLAPSED, H_EXPANDED = 480, 390, 712
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        # 收起/展开都与主窗口居中对齐，并把展开后的整体夹在屏幕内；动画期间中心恒定
+        # 顶部固定、只向下撑开：位置全程不动，避免 Windows 移动窗口时的位图滚动造成横条残影；
+        # 收起态与主窗口居中，展开后整体夹在屏幕内
         center_x = self.root.winfo_rootx() + self.root.winfo_width() // 2
         center_y = self.root.winfo_rooty() + self.root.winfo_height() // 2
         x = max(0, min(center_x - W // 2, max(0, sw - W)))
-        half = H_EXPANDED // 2
-        center_y = max(half + 4, min(center_y, sh - half - 4))
+        y = max(4, min(center_y - H_COLLAPSED // 2, max(4, sh - H_EXPANDED - 4)))
 
         def geom(h):
-            return "%dx%d+%d+%d" % (W, h, x, center_y - h // 2)
+            return "%dx%d+%d+%d" % (W, h, x, y)
 
         top.geometry(geom(H_COLLAPSED))
 
@@ -782,8 +782,10 @@ class App:
             top._about_anim = top.after(16, frame)
         top.protocol("WM_DELETE_WINDOW", lambda: self._about_close(top))
         top._photos = []
-        outer = tk.Frame(top, bg=C["card"], padx=24, pady=18)
-        outer.pack(fill="both", expand=True)
+        # 内容区固定为展开后的完整高度：窗口只做裁切露出，动画期间子控件零重排、零撕裂
+        outer = tk.Frame(top, bg=C["card"], padx=24, pady=18, height=H_EXPANDED)
+        outer.pack(fill="x")
+        outer.pack_propagate(False)
 
         head = tk.Frame(outer, bg=C["card"])
         head.pack(fill="x")
@@ -859,7 +861,10 @@ class App:
 
         # 收款码内容预先建好、图片预先解码：点击只做 pack + 高度动画，
         # 避免动画途中解码 PNG / 新建控件阻塞 Tk 单线程事件循环
+        # 收款码一开始就 pack 好、图片已解码；收起态由窗口高度自然裁掉，
+        # 点击展开/收起全程不做任何 pack/destroy/图片解码
         qr_area = tk.Frame(outer, bg=C["card"])
+        qr_area.pack(fill="x", pady=(0, 8))
         row = tk.Frame(qr_area, bg=C["card"])
         row.pack(anchor="w", pady=(10, 0))
         for fn in ("支持作者_支付宝.png", "支持作者_微信.png"):
@@ -879,13 +884,8 @@ class App:
 
         def toggle_qr():
             state["open"] = not state["open"]
-            if state["open"]:
-                qr_area.pack(fill="x", pady=(0, 8))
-                toggle.configure(text="收起收款码")
-                animate_to(H_EXPANDED)
-            else:
-                toggle.configure(text="展开收款码")
-                animate_to(H_COLLAPSED, on_done=lambda: qr_area.pack_forget())
+            toggle.configure(text="收起收款码" if state["open"] else "展开收款码")
+            animate_to(H_EXPANDED if state["open"] else H_COLLAPSED)
 
         top.grab_set()
         top.focus_set()
