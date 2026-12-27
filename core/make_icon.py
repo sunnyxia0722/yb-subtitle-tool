@@ -1,61 +1,63 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-生成 YB Scribe 图标并内嵌到 YBScribe.exe（Win32 RT_ICON / RT_GROUP_ICON 资源）。
+把「图标 v0.14 定稿」的 YBScribe.ico 注入 YBScribe.exe（Win32 RT_ICON / RT_GROUP_ICON）。
+
+只读引用交付包内的定稿图标，不重画、不改色、不生成任何图标副本。
+定稿 ICO 的 7 帧为 PNG 压缩帧；这里仅把每帧原像素无损转码为 32-bit BGRA DIB
+（ICO 的传统资源格式，兼容 Windows 各版本资源管理器大/小图标），16px 使用定稿自带的
+独立简化帧，不做缩放。
+
 用法：python core/make_icon.py [exe_path]
-依赖：Pillow（仅生成图标时需要；成品 exe 不需要）。
+不传 exe_path 时同时更新源码仓与绿色版目录下的 YBScribe.exe。
 """
 import ctypes
 import os
 import struct
 import sys
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-ICON_PATH = os.path.join(HERE, "YBScribe.ico")
+# 定稿图标目录只读；同机交付包绝对路径（含空格）
+FINAL_ICO = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
+             r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
 SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
-def draw_base(size=1024):
-    """圆角蓝底 + 白色播放三角 + 三条字幕线（视频 -> 文字稿）。"""
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    grad = Image.new("RGBA", (size, size))
-    px = grad.load()
-    c0, c1 = (24, 52, 128), (37, 125, 235)
-    for y in range(size):
-        t = y / float(size - 1)
-        r = int(c0[0] + (c1[0] - c0[0]) * t)
-        g = int(c0[1] + (c1[1] - c0[1]) * t)
-        b = int(c0[2] + (c1[2] - c0[2]) * t)
-        for x in range(size):
-            px[x, y] = (r, g, b, 255)
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        (18, 18, size - 18, size - 18), radius=int(size * 0.22), fill=255)
-    img.paste(grad, (0, 0), mask)
-
-    d = ImageDraw.Draw(img)
-    d.polygon([(int(size * 0.33), int(size * 0.20)),
-               (int(size * 0.33), int(size * 0.56)),
-               (int(size * 0.71), int(size * 0.38))], fill=(255, 255, 255, 255))
-    for yf, wf in zip((0.64, 0.73, 0.82), (0.62, 0.52, 0.38)):
-        x0 = int(size * 0.19)
-        x1 = int(size * (0.19 + wf))
-        y0 = int(size * yf)
-        h = int(size * 0.045)
-        d.rounded_rectangle((x0, y0, x1, y0 + h), radius=h // 2,
-                            fill=(226, 242, 255, 255))
-    return img
+def read_final_ico(path=FINAL_ICO):
+    """解析定稿 ICO 的帧表，返回 {size: PNG bytes}；只读，不改动源文件。"""
+    if not os.path.isfile(path):
+        raise FileNotFoundError("定稿图标不存在：" + path)
+    data = open(path, "rb").read()
+    res, typ, count = struct.unpack_from("<HHH", data, 0)
+    if (res, typ) != (0, 1) or count != len(SIZES):
+        raise ValueError("定稿 ICO 头不符合预期：%s" % ((res, typ, count),))
+    frames = {}
+    for i in range(count):
+        w, h, cc, rs, planes, bpp, size, offset = struct.unpack_from(
+            "<BBBBHHII", data, 6 + 16 * i)
+        s = w or 256
+        assert s == (h or 256), "非方形帧"
+        blob = data[offset:offset + size]
+        if blob[:4] != b"\x89PNG":
+            raise ValueError("定稿第 %d 帧不是 PNG：" % s)
+        frames[s] = blob
+    assert tuple(sorted(frames)) == SIZES, "定稿尺寸集合不符"
+    return frames
 
 
-def to_dib(im):
-    """RGBA -> 32-bit BGRA DIB（含 AND mask，标准 ICO 图像数据）。"""
+def png_to_dib(png_bytes):
+    """PNG 原像素 -> 32-bit BGRA DIB（含全 0 AND mask），不改色、不缩放。"""
+    im = Image.open(__import__("io").BytesIO(png_bytes)).convert("RGBA")
     w, h = im.size
-    bgra = bytearray()
-    for r, g, b, a in im.convert("RGBA").getdata():
-        bgra += bytes((b, g, r, a))
+    raw = im.tobytes()  # RGBA, 行优先
+    bgra = bytearray(len(raw))
+    bgra[0::4] = raw[2::4]
+    bgra[1::4] = raw[1::4]
+    bgra[2::4] = raw[0::4]
+    bgra[3::4] = raw[3::4]
     stride = w * 4
     xor = b"".join(bytes(bgra[y * stride:(y + 1) * stride])
                    for y in range(h - 1, -1, -1))
@@ -65,22 +67,9 @@ def to_dib(im):
     return hdr + xor + and_mask
 
 
-def build_ico():
-    base = draw_base()
-    images = {s: to_dib(base.resize((s, s), Image.Resampling.LANCZOS)) for s in SIZES}
-    header = struct.pack("<HHH", 0, 1, len(SIZES))
-    entries, blobs = [], []
-    offset = 6 + 16 * len(SIZES)
-    for s in SIZES:
-        data = images[s]
-        entries.append(struct.pack("<BBBBHHII",
-                                   0 if s == 256 else s, 0 if s == 256 else s,
-                                   0, 0, 1, 32, len(data), offset))
-        blobs.append(data)
-        offset += len(data)
-    with open(ICON_PATH, "wb") as f:
-        f.write(header + b"".join(entries) + b"".join(blobs))
-    return images
+def load_final_images(path=FINAL_ICO):
+    """返回 {size: DIB bytes}，供注入 exe 资源使用。"""
+    return {s: png_to_dib(blob) for s, blob in read_final_ico(path).items()}
 
 
 def inject(exe_path, images):
@@ -119,13 +108,18 @@ def inject(exe_path, images):
 
 
 def main():
-    images = build_ico()
-    exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "YBScribe.exe")
-    if os.path.isfile(exe):
-        inject(os.path.abspath(exe), images)
+    images = load_final_images()
+    print("FINAL_ICO_READ:", FINAL_ICO, "frames=", SIZES)
+    if len(sys.argv) > 1:
+        targets = [sys.argv[1]]
     else:
-        print("EXE_NOT_FOUND_SKIP_INJECT:", exe)
-    print("ICO_WRITTEN:", ICON_PATH, os.path.getsize(ICON_PATH), "bytes")
+        targets = [os.path.join(ROOT, "YBScribe.exe"),
+                   os.path.join(os.path.dirname(ROOT), "字幕工具-绿色版", "YBScribe.exe")]
+    for exe in targets:
+        if os.path.isfile(exe):
+            inject(os.path.abspath(exe), images)
+        else:
+            print("EXE_NOT_FOUND_SKIP_INJECT:", exe)
 
 
 if __name__ == "__main__":
