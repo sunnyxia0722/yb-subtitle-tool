@@ -88,6 +88,31 @@ C = {
     "log_bg": "#0F172A", "log_fg": "#E2E8F0", "run_bg": "#DBEAFE", "run_fg": "#1D4ED8",
 }
 FONT = "Microsoft YaHei UI"
+# 全软件统一动效时长：弹出、关闭、收款码展开/收起都走这一个值，未来新增点击展开沿用
+ANIM_DUR = 0.40
+
+
+def _ease_in_out(t):
+    return 4 * t ** 3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
+
+
+def run_anim(win, slot, dur, apply, on_done=None):
+    """时间驱动 cubic ease-in-out：起步柔、中段顺、收尾稳；慢帧自动追进度，不排队堆积。"""
+    try:
+        win.after_cancel(getattr(win, slot, None))
+    except Exception:
+        pass
+    t0 = time.perf_counter()
+
+    def frame():
+        t = min(1.0, (time.perf_counter() - t0) / dur)
+        apply(_ease_in_out(t))
+        if t < 1.0:
+            setattr(win, slot, win.after(16, frame))
+        elif on_done:
+            on_done()
+
+    setattr(win, slot, win.after(16, frame))
 
 
 def center_on_screen(win, width, height):
@@ -779,16 +804,35 @@ class App:
             self.refresh_settings()
 
     # ---------- 关于（侧栏底部入口，不弹启动窗） ----------
-    def _about_close(self, top):
+    def _about_close(self, top, final=False):
+        if getattr(top, "_about_closing", False) and not final:
+            return
+        # 关闭也走中心缩回动画，与弹出、收款码展开/收起共用 ANIM_DUR
+        if not final and getattr(top, "_about_zoom", None) is not None:
+            top._about_closing = True
+            try:
+                top.after_cancel(getattr(top, "_about_anim", None))
+            except Exception:
+                pass
+            apply_zoom, clear_zoom = top._about_zoom
+            start_s = top._about_zoom_state["s"]
+            run_anim(top, "_about_zoom_anim", ANIM_DUR,
+                     lambda e: apply_zoom(start_s + (0.02 - start_s) * e),
+                     on_done=lambda: self._about_close(top, final=True))
+            return
         try:
             top.after_cancel(getattr(top, "_about_anim", None))
+            top.after_cancel(getattr(top, "_about_zoom_anim", None))
         except Exception:
             pass
         try:
             top.grab_release()
         except Exception:
             pass
-        top.destroy()
+        try:
+            top.destroy()
+        except tk.TclError:
+            pass
         self._about_win = None
 
     def show_about(self):
@@ -857,6 +901,32 @@ class App:
         outer.pack(fill="x")
         outer.pack_propagate(False)
         mask_bottom = tk.Frame(top, bg=TRANSPARENT)
+        # 弹出/关闭的中心缩放遮罩：窗口本体零 move / 零 resize，四块透明色遮罩
+        # 从中心裁出一个小矩形并放大到全卡，避开 Windows 缩放窗口时的位图撕裂
+        zm = {k: tk.Frame(top, bg=TRANSPARENT)
+              for k in ("top", "bottom", "left", "right")}
+        for w in zm.values():
+            w.tkraise()
+        top._about_zoom_state = {"s": 0.02}
+
+        def set_zoom(s):
+            s = max(0.02, min(1.0, s))
+            vw = max(2, int(W * s))
+            vh = max(2, int(H_EXPANDED * s))
+            vx = (W - vw) // 2
+            vy = (H_EXPANDED - vh) // 2
+            zm["top"].place(x=0, y=0, width=W, height=vy)
+            zm["bottom"].place(x=0, y=vy + vh, width=W, height=H_EXPANDED - vy - vh)
+            zm["left"].place(x=0, y=vy, width=vx, height=vh)
+            zm["right"].place(x=vx + vw, y=vy, width=W - vx - vw, height=vh)
+            top._about_zoom_state["s"] = s
+
+        def clear_zoom():
+            for w in zm.values():
+                w.place_forget()
+            top._about_zoom_state["s"] = 1.0
+
+        top._about_zoom = (set_zoom, clear_zoom)
         reveal = {"h": H_COLLAPSED}
 
         def set_reveal(h):
@@ -867,30 +937,14 @@ class App:
             reveal["h"] = h
 
         def animate_to(target, on_done=None):
-            """时间驱动 cubic ease-in-out（0.8s）：起步柔、中段顺、收尾稳，慢帧直接追上进度。"""
-            try:
-                top.after_cancel(getattr(top, "_about_anim", None))
-            except Exception:
-                pass
             start = reveal["h"]
             if abs(target - start) < 2:
                 set_reveal(target)
                 if on_done:
                     on_done()
                 return
-            t0 = time.perf_counter()
-            dur = 0.80
-
-            def frame():
-                t = min(1.0, (time.perf_counter() - t0) / dur)
-                eased = 4 * t ** 3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
-                set_reveal(start + (target - start) * eased)
-                if t < 1.0:
-                    top._about_anim = top.after(16, frame)
-                elif on_done:
-                    on_done()
-
-            top._about_anim = top.after(16, frame)
+            run_anim(top, "_about_anim", ANIM_DUR,
+                     lambda e: set_reveal(start + (target - start) * e), on_done)
 
         head = tk.Frame(outer, bg=ABOUT_BG)
         head.pack(fill="x")
@@ -998,6 +1052,9 @@ class App:
             animate_to(H_EXPANDED if state["open"] else H_COLLAPSED)
 
         set_reveal(H_COLLAPSED)
+        set_zoom(0.02)
+        run_anim(top, "_about_zoom_anim", ANIM_DUR,
+                 lambda e: set_zoom(e), on_done=clear_zoom)
         top.grab_set()
         top.focus_set()
 
