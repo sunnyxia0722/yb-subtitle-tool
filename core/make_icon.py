@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-把「图标 v0.61 定稿」的 YBScribe.ico 注入 YBScribe.exe（Win32 RT_ICON / RT_GROUP_ICON）。
+把「图标 v0.64 B 定稿」的 YBScribe.ico 注入 YBScribe.exe（Win32 RT_ICON / RT_GROUP_ICON）。
 
 只读引用交付包内的定稿图标，不重画、不改色、不生成任何图标副本。
 定稿 ICO 的 7 帧为 PNG 压缩帧；这里仅把每帧原像素无损转码为 32-bit BGRA DIB
