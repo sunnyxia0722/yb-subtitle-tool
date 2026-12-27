@@ -748,6 +748,16 @@ class App:
         W, H_COLLAPSED, H_EXPANDED = 480, 390, 712
         TITLE_H = 30
         TRANSPARENT = "#010203"  # 界面绝不会用到的色键，配合 -transparentcolor 做透明边框
+        # 深色浮层：与左侧栏同色，靠 1px 亮边 + 白字与主页面浅色底拉开层级
+        ABOUT_BG = C["sidebar"]       # #1E293B
+        ABOUT_EDGE = "#475569"        # 1px 外边框
+        ABOUT_LINE = "#334155"        # 内部分割线
+        ABOUT_TEXT = "#FFFFFF"        # 主文字
+        ABOUT_SUB = "#CBD5E1"         # 正文说明
+        ABOUT_MUTED = "#94A3B8"       # 弱标签 / 标题栏
+        ABOUT_LINK = "#60A5FA"        # 深底上的链接蓝
+        ABOUT_LINK_HOVER = "#93C5FD"
+        ABOUT_OK = "#4ADE80"          # 深底上的提示绿
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         center_x = self.root.winfo_rootx() + self.root.winfo_width() // 2
         center_y = self.root.winfo_rooty() + self.root.winfo_height() // 2
@@ -768,22 +778,23 @@ class App:
         top._photos = []
 
         # 卡片（含自绘标题栏）固定为展开高度，随 pad 在固定窗口内上下对称露出
-        card = tk.Frame(top, bg=C["card"], width=W, height=H_EXPANDED)
+        card = tk.Frame(top, bg=ABOUT_BG, width=W, height=H_EXPANDED,
+                        highlightthickness=1, highlightbackground=ABOUT_EDGE)
         card.pack_propagate(False)
-        bar = tk.Frame(card, bg=C["card"], height=TITLE_H)
+        bar = tk.Frame(card, bg=ABOUT_BG, height=TITLE_H)
         bar.pack(fill="x")
         bar.pack_propagate(False)
         tk.Label(bar, text="关于 YB Scribe", font=(FONT, 9),
-                 bg=C["card"], fg=C["muted"], anchor="w").pack(side="left", padx=(14, 0))
-        close_lb = tk.Label(bar, text="×", font=(FONT, 13), bg=C["card"],
-                            fg=C["muted"], cursor="hand2", width=3)
+                 bg=ABOUT_BG, fg=ABOUT_MUTED, anchor="w").pack(side="left", padx=(14, 0))
+        close_lb = tk.Label(bar, text="×", font=(FONT, 13), bg=ABOUT_BG,
+                            fg=ABOUT_MUTED, cursor="hand2", width=3)
         close_lb.pack(side="right")
         close_lb.bind("<Button-1>", lambda e: self._about_close(top))
-        close_lb.bind("<Enter>", lambda e: close_lb.configure(fg=C["text"]))
-        close_lb.bind("<Leave>", lambda e: close_lb.configure(fg=C["muted"]))
-        tk.Frame(bar, bg=C["border"], height=1).pack(side="bottom", fill="x")
+        close_lb.bind("<Enter>", lambda e: close_lb.configure(fg=ABOUT_TEXT))
+        close_lb.bind("<Leave>", lambda e: close_lb.configure(fg=ABOUT_MUTED))
+        tk.Frame(bar, bg=ABOUT_LINE, height=1).pack(side="bottom", fill="x")
         # 内容区固定为展开后的完整高度，动画期间子控件零重排
-        outer = tk.Frame(card, bg=C["card"], padx=24, pady=18,
+        outer = tk.Frame(card, bg=ABOUT_BG, padx=24, pady=18,
                          height=H_EXPANDED - TITLE_H)
         outer.pack(fill="x")
         outer.pack_propagate(False)
@@ -823,28 +834,28 @@ class App:
 
             top._about_anim = top.after(16, frame)
 
-        head = tk.Frame(outer, bg=C["card"])
+        head = tk.Frame(outer, bg=ABOUT_BG)
         head.pack(fill="x")
         avatar = os.path.join(ASSETS_DIR, "胖布布头像.png")
         if os.path.isfile(avatar):
             try:
                 photo = tk.PhotoImage(file=avatar).subsample(2, 2)   # 192 -> 96
                 top._photos.append(photo)
-                tk.Label(head, image=photo, bg=C["card"], bd=0).pack(side="left", padx=(0, 14))
+                tk.Label(head, image=photo, bg=ABOUT_BG, bd=0).pack(side="left", padx=(0, 14))
             except Exception:
                 pass
-        info = tk.Frame(head, bg=C["card"])
+        info = tk.Frame(head, bg=ABOUT_BG)
         info.pack(side="left", fill="x", expand=True)
         tk.Label(info, text="SunnyXia · 勇气行动", font=(FONT, 14, "bold"),
-                 bg=C["card"], fg=C["text"]).pack(anchor="w")
+                 bg=ABOUT_BG, fg=ABOUT_TEXT).pack(anchor="w")
         tk.Label(info, text="现实就是真理，省钱就是赚钱", font=(FONT, 9),
-                 bg=C["card"], fg=C["muted"]).pack(anchor="w", pady=(3, 0))
+                 bg=ABOUT_BG, fg=ABOUT_SUB).pack(anchor="w", pady=(3, 0))
         tk.Label(info, text="YB Scribe v1.2.0 · 免费绿色版", font=(FONT, 9),
-                 bg=C["card"], fg=C["muted"]).pack(anchor="w", pady=(2, 0))
+                 bg=ABOUT_BG, fg=ABOUT_MUTED).pack(anchor="w", pady=(2, 0))
 
-        tk.Frame(outer, bg=C["border"], height=1).pack(fill="x", pady=(14, 8))
+        tk.Frame(outer, bg=ABOUT_LINE, height=1).pack(fill="x", pady=(14, 8))
 
-        tip = tk.Label(outer, text="", font=(FONT, 9), bg=C["card"], fg=C["ok"])
+        tip = tk.Label(outer, text="", font=(FONT, 9), bg=ABOUT_BG, fg=ABOUT_OK)
         def set_tip(msg):
             tip.configure(text=msg)
             try:
@@ -854,15 +865,15 @@ class App:
             top._tip_job = top.after(2500, lambda: tip.configure(text=""))
 
         def link_row(name, value, action):
-            row = tk.Frame(outer, bg=C["card"])
+            row = tk.Frame(outer, bg=ABOUT_BG)
             row.pack(fill="x", pady=3)
-            tk.Label(row, text=name, font=(FONT, 10), bg=C["card"], fg=C["muted"]).pack(side="left")
-            lb = tk.Label(row, text=value, font=(FONT, 10), bg=C["card"],
-                          fg=C["primary"], cursor="hand2")
+            tk.Label(row, text=name, font=(FONT, 10), bg=ABOUT_BG, fg=ABOUT_SUB).pack(side="left")
+            lb = tk.Label(row, text=value, font=(FONT, 10), bg=ABOUT_BG,
+                          fg=ABOUT_LINK, cursor="hand2")
             lb.pack(side="right")
             lb.bind("<Button-1>", lambda e, fn=action: fn())
-            lb.bind("<Enter>", lambda e, w=lb: w.configure(fg=C["primary_hover"]))
-            lb.bind("<Leave>", lambda e, w=lb: w.configure(fg=C["primary"]))
+            lb.bind("<Enter>", lambda e, w=lb: w.configure(fg=ABOUT_LINK_HOVER))
+            lb.bind("<Leave>", lambda e, w=lb: w.configure(fg=ABOUT_LINK))
 
         def open_url(url):
             try:
@@ -884,24 +895,27 @@ class App:
         link_row("GitHub 更新 / 反馈", "Releases 页面 ↗", lambda: open_url(ABOUT_GITHUB))
         tip.pack(anchor="e", pady=(4, 0))
 
-        tk.Frame(outer, bg=C["border"], height=1).pack(fill="x", pady=(12, 10))
+        tk.Frame(outer, bg=ABOUT_LINE, height=1).pack(fill="x", pady=(12, 10))
 
-        sp = tk.Frame(outer, bg=C["card"])
+        sp = tk.Frame(outer, bg=ABOUT_BG)
         sp.pack(fill="x")
-        tk.Label(sp, text="支持作者", font=(FONT, 11, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Label(sp, text="支持作者", font=(FONT, 11, "bold"), bg=ABOUT_BG, fg=ABOUT_TEXT).pack(side="left")
         toggle = btn(sp, "展开收款码", None, primary=False, small=True)
-        toggle.configure(command=lambda: toggle_qr())
+        toggle.configure(bg=ABOUT_LINE, fg=ABOUT_TEXT, activebackground=ABOUT_EDGE,
+                         activeforeground=ABOUT_TEXT, highlightbackground=ABOUT_EDGE,
+                         command=lambda: toggle_qr())
         toggle.pack(side="right")
         tk.Label(outer, text="软件永久免费、无广告；赞助完全自愿，不解锁任何功能。\n赞助也不换取技术支持承诺。",
-                 font=(FONT, 9), bg=C["card"], fg=C["muted"], justify="left").pack(anchor="w", pady=(6, 0))
+                 font=(FONT, 9), bg=ABOUT_BG, fg=ABOUT_SUB, justify="left").pack(anchor="w", pady=(6, 0))
 
         # 收款码内容预先建好、图片预先解码：点击只做 pack + 高度动画，
         # 避免动画途中解码 PNG / 新建控件阻塞 Tk 单线程事件循环
         # 收款码一开始就 pack 好、图片已解码；收起态由窗口高度自然裁掉，
         # 点击展开/收起全程不做任何 pack/destroy/图片解码
-        qr_area = tk.Frame(outer, bg=C["card"])
+        # 二维码是白底黑码，必须留白色小底板，否则深色卡片上黑码会糊成一片
+        qr_area = tk.Frame(outer, bg=ABOUT_BG)
         qr_area.pack(fill="x", pady=(0, 8))
-        row = tk.Frame(qr_area, bg=C["card"])
+        row = tk.Frame(qr_area, bg=ABOUT_BG)
         row.pack(anchor="w", pady=(10, 0))
         for fn in ("支持作者_支付宝.png", "支持作者_微信.png"):
             path = os.path.join(ASSETS_DIR, fn)
@@ -910,11 +924,13 @@ class App:
             try:
                 photo = tk.PhotoImage(file=path)
                 top._photos.append(photo)
-                tk.Label(row, image=photo, bg=C["card"], bd=0).pack(side="left", padx=(0, 10))
+                holder = tk.Frame(row, bg="#FFFFFF", padx=4, pady=4)
+                holder.pack(side="left", padx=(0, 10))
+                tk.Label(holder, image=photo, bg="#FFFFFF", bd=0).pack()
             except Exception:
                 pass
         tk.Label(row, text="支付宝扫一扫\n金额随意\n\n换码只需替换\n资源目录里的图片",
-                 font=(FONT, 9), bg=C["card"], fg=C["muted"],
+                 font=(FONT, 9), bg=ABOUT_BG, fg=ABOUT_SUB,
                  justify="left").pack(side="left", anchor="n")
         state = {"open": False}
 
