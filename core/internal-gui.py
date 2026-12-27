@@ -90,6 +90,64 @@ C = {
 FONT = "Microsoft YaHei UI"
 
 
+def center_on_screen(win, width, height):
+    """启动时把窗口精确摆在可用桌面正中（不含任务栏），不记忆位置。
+
+    只给 Tk geometry("宽x高") 时 Windows 会按级联/上次位置乱摆；而 Tk 的 +x+y
+    定位的是客户区，标题栏和边框会额外占掉一圈，肉眼仍偏下。这里先用 geometry
+    定尺寸，再用 Win32 SetWindowPos 按「外框」对齐工作区中心。
+    """
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    w = min(width, max(320, sw - 24))
+    h = min(height, max(240, sh - 72))
+    win.geometry("%dx%d+%d+%d" % (w, h, max(0, (sw - w) // 2), max(0, (sh - h) // 2)))
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+        u32 = ctypes.windll.user32
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        u32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SPI_GETWORKAREA = 0x0030
+
+        def _place():
+            try:
+                hwnd = int(win.frame(), 16)
+                wa = RECT()
+                r = RECT()
+                if not hwnd or not u32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(wa), 0):
+                    return
+                if not u32.GetWindowRect(hwnd, ctypes.byref(r)):
+                    return
+                ow, oh = r.right - r.left, r.bottom - r.top
+                if ow <= 0 or oh <= 0:
+                    return
+                tx = wa.left + max(0, (wa.right - wa.left - ow) // 2)
+                ty = wa.top + max(0, (wa.bottom - wa.top - oh) // 2)
+                if r.left != tx or r.top != ty:
+                    u32.SetWindowPos(hwnd, 0, tx, ty, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            except Exception:
+                pass
+
+        # 映射前后各纠一次：首次映射被窗口管理器挪动时也能拉回正中，之后不再干预用户拖动
+        win.after_idle(_place)
+        bound = [win.bind("<Map>", lambda e: (_place(), win.unbind("<Map>", bound[0])), add="+")]
+    except Exception:
+        pass
+
+
 def load_config():
     # 老版配置在包根目录，自动迁到「运行环境/」一次，保持根目录只有启动与说明
     legacy = os.path.join(BASE, "配置.json")
@@ -560,7 +618,7 @@ class App:
                 self.root.iconbitmap(FINAL_ICON)
         except tk.TclError:
             pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
-        self.root.geometry("1060x780")
+        center_on_screen(self.root, 1060, 780)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
         self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
