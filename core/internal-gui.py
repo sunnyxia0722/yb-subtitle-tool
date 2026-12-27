@@ -10,6 +10,11 @@ import sys
 import json
 import glob
 import time
+import zlib
+import base64
+import struct
+import ctypes
+from ctypes import wintypes
 import queue
 import threading
 import subprocess
@@ -171,6 +176,156 @@ def center_on_screen(win, width, height):
         bound = [win.bind("<Map>", lambda e: (_place(), win.unbind("<Map>", bound[0])), add="+")]
     except Exception:
         pass
+
+
+def _win_rect(win):
+    """窗口外框屏幕坐标 (left, top, right, bottom)，失败时退回 Tk 客户区坐标。"""
+    try:
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+        r = RECT()
+        u32 = ctypes.windll.user32
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        if u32.GetWindowRect(int(win.frame(), 16), ctypes.byref(r)):
+            return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        pass
+    x, y = win.winfo_rootx(), win.winfo_rooty()
+    return (x, y, x + win.winfo_width(), y + win.winfo_height())
+
+
+def _work_area():
+    """可用桌面区域（排除任务栏），失败时退回整屏。"""
+    try:
+        class RECT(ctypes.Structure):
+            _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                        ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+        wa = RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0):
+            return (wa.left, wa.top, wa.right, wa.bottom)
+    except Exception:
+        pass
+    return (0, 0, ctypes.windll.user32.GetSystemMetrics(0),
+            ctypes.windll.user32.GetSystemMetrics(1))
+
+
+def _exe_icon_image(size=48):
+    """直接从 YBScribe.exe 内嵌 RT_ICON 读指定尺寸帧，转内存 PNG 供 Tk 显示。
+
+    不复制图标文件进项目、不依赖同机只读交付包路径：绿色版解压到任何电脑，
+    标题栏都能显示与任务栏/开始菜单完全一致的定稿图标。
+    """
+    exe = os.path.join(BASE, "YBScribe.exe")
+    if not os.path.isfile(exe):
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+        k32.LoadLibraryExW.restype = wintypes.HMODULE
+        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+        k32.FindResourceW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
+        k32.FindResourceW.restype = wintypes.HANDLE
+        k32.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+        k32.LoadResource.restype = wintypes.HGLOBAL
+        k32.LockResource.argtypes = [wintypes.HGLOBAL]
+        k32.LockResource.restype = ctypes.c_void_p
+        k32.SizeofResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+        k32.SizeofResource.restype = wintypes.DWORD
+
+        def res(rid, rtype):
+            hr = k32.FindResourceW(h, ctypes.c_void_p(rid), ctypes.c_void_p(rtype))
+            if not hr:
+                return None
+            hg = k32.LoadResource(h, hr)
+            sz = k32.SizeofResource(h, hr)
+            return ctypes.string_at(k32.LockResource(hg), sz)
+
+        h = k32.LoadLibraryExW(exe, None, 0x00000002)  # LOAD_LIBRARY_AS_DATAFILE
+        if not h:
+            return None
+        grp = res(1, 14)  # RT_GROUP_ICON
+        if not grp:
+            k32.FreeLibrary(h)
+            return None
+        cnt = struct.unpack_from("<H", grp, 4)[0]
+        rid = None
+        for i in range(cnt):
+            w, hh, cc, rs, pl, bpp, sz, entry_id = struct.unpack_from("<BBBBHHIH", grp, 6 + 14 * i)
+            if (w or 256) == size:
+                rid = entry_id
+                break
+        blob = res(rid, 3) if rid is not None else None  # RT_ICON
+        k32.FreeLibrary(h)
+        if not blob:
+            return None
+        hdr_sz, w, h2 = struct.unpack_from("<Iii", blob, 0)
+        hh = h2 // 2
+        stride = w * 4
+        xor = blob[hdr_sz:hdr_sz + stride * hh]
+        if len(xor) < stride * hh:
+            return None
+        rgba = bytearray(w * hh * 4)
+        for y in range(hh):
+            src = xor[(hh - 1 - y) * stride:(hh - y) * stride]
+            dst = y * stride
+            for x in range(w):
+                b, g, r, a = src[x * 4:x * 4 + 4]
+                p = dst + x * 4
+                rgba[p] = r; rgba[p + 1] = g; rgba[p + 2] = b; rgba[p + 3] = a
+
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+        rows = b"".join(b"\x00" + bytes(rgba[y * stride:(y + 1) * stride]) for y in range(hh))
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", w, hh, 8, 6, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(rows, 6))
+               + chunk(b"IEND", b""))
+        return tk.PhotoImage(data=base64.b64encode(png).decode("ascii"), format="png")
+    except Exception:
+        return None
+
+
+def _setup_frameless_window(win):
+    """自绘标题栏所需：去系统边框后补回可缩放厚边框，并保留任务栏按钮与 Alt+Tab。"""
+    win.overrideredirect(True)
+    win.update_idletasks()
+    try:
+        u32 = ctypes.windll.user32
+        hwnd = int(win.frame(), 16)
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        get_long = u32.GetWindowLongPtrW if ptr_size == 8 else u32.GetWindowLongW
+        set_long = u32.SetWindowLongPtrW if ptr_size == 8 else u32.SetWindowLongW
+        get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_long.restype = ctypes.c_longlong if ptr_size == 8 else ctypes.c_long
+        set_long.argtypes = [wintypes.HWND, ctypes.c_int,
+                             ctypes.c_longlong if ptr_size == 8 else ctypes.c_long]
+        set_long.restype = ctypes.c_longlong if ptr_size == 8 else ctypes.c_long
+        u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.IsZoomed.argtypes = [wintypes.HWND]
+        u32.IsZoomed.restype = wintypes.BOOL
+        GWL_STYLE, GWL_EXSTYLE = -16, -20
+        WS_THICKFRAME = 0x00040000
+        WS_SYSMENU = 0x00080000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_TOOLWINDOW = 0x00000080
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0004, 0x0020
+        style = get_long(hwnd, GWL_STYLE) | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        set_long(hwnd, GWL_STYLE, style)
+        exstyle = (get_long(hwnd, GWL_EXSTYLE) | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+        set_long(hwnd, GWL_EXSTYLE, exstyle)
+        u32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+        return hwnd
+    except Exception:
+        return 0
 
 
 def load_config():
@@ -643,9 +798,11 @@ class App:
                 self.root.iconbitmap(FINAL_ICON)
         except tk.TclError:
             pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
+        self._hwnd = _setup_frameless_window(self.root)
         center_on_screen(self.root, 1060, 780)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
+        self._build_titlebar()
         self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
         self.queue_running = False    # 队列调度器已启动（含任务间隙）
         self.stop_all = False         # 用户点「停止」：中止全部并行任务并清空等待项
@@ -739,18 +896,79 @@ class App:
             self._refresh_bridge_card()
         self.root.after(6000, self._tick_bridge)
 
+    # ---------- 自绘标题栏（48px 定稿图标贴左上角） ----------
+    def _build_titlebar(self):
+        bar = tk.Frame(self.root, bg=C["sidebar"], height=48)
+        bar.pack(side="top", fill="x")
+        bar.pack_propagate(False)
+        self._titlebar = bar
+        self._title_photos = []
+        photo = _exe_icon_image(48)
+        if photo is None:
+            p48 = os.path.join(os.path.dirname(FINAL_ICON), "YBScribe-48.png")
+            if os.path.isfile(p48):
+                try:
+                    photo = tk.PhotoImage(file=p48)
+                except tk.TclError:
+                    photo = None
+        if photo is not None:
+            self._title_photos.append(photo)
+            tk.Label(bar, image=photo, bg=C["sidebar"], bd=0).pack(side="left")
+
+        tk.Label(bar, text="YB Scribe", font=(FONT, 13, "bold"),
+                 bg=C["sidebar"], fg="#FFFFFF").pack(side="left", padx=(12, 8))
+        tk.Label(bar, text="YouTube / B站 字幕与文案提取", font=(FONT, 9),
+                 bg=C["sidebar"], fg="#94A3B8").pack(side="left")
+
+        def sys_cmd(cmd):
+            try:
+                ctypes.windll.user32.ShowWindow(int(self.root.frame(), 16), cmd)
+            except Exception:
+                pass
+
+        def is_max():
+            try:
+                return bool(ctypes.windll.user32.IsZoomed(int(self.root.frame(), 16)))
+            except Exception:
+                return False
+
+        def toggle_max():
+            sys_cmd(9 if is_max() else 3)   # SW_RESTORE(9) / SW_MAXIMIZE(3)
+
+        def win_btn(text, cmd, hover="#334155"):
+            b = tk.Label(bar, text=text, font=(FONT, 12), bg=C["sidebar"],
+                         fg="#CBD5E1", width=3, cursor="hand2")
+            b.pack(side="right", fill="y")
+            b.bind("<Button-1>", lambda e, f=cmd: f())
+            b.bind("<Enter>", lambda e, w=b, c=hover: w.configure(bg=c, fg="#FFFFFF"))
+            b.bind("<Leave>", lambda e, w=b: w.configure(bg=C["sidebar"], fg="#CBD5E1"))
+            return b
+
+        win_btn("×", lambda e=None: self.on_close(), "#DC2626")
+        win_btn("□", lambda e=None: toggle_max())
+        win_btn("−", lambda e=None: sys_cmd(6))
+
+        def drag(e):
+            try:
+                u32 = ctypes.windll.user32
+                u32.ReleaseCapture()
+                u32.SendMessageW(int(self.root.frame(), 16), 0x00A1, 0x0002, 0)
+            except Exception:
+                pass
+
+        bar.bind("<Button-1>", drag)
+        bar.bind("<Double-Button-1>", lambda e: toggle_max())
+        for child in bar.winfo_children():
+            if child.cget("text") not in ("×", "□", "−"):
+                child.bind("<Button-1>", drag)
+                child.bind("<Double-Button-1>", lambda e: toggle_max())
+
     # ---------- 主框架 ----------
     def _build_shell(self):
         side = tk.Frame(self.root, bg=C["sidebar"], width=200)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-
-        head = tk.Frame(side, bg=C["sidebar"])
-        head.pack(fill="x", padx=20, pady=(26, 22))
-        tk.Label(head, text="YB Scribe", font=(FONT, 18, "bold"),
-                 bg=C["sidebar"], fg="#FFFFFF").pack(anchor="w")
-        tk.Label(head, text="YouTube / B站 文字稿", font=(FONT, 9),
-                 bg=C["sidebar"], fg="#94A3B8").pack(anchor="w", pady=(4, 0))
+        tk.Frame(side, bg=C["sidebar"], height=16).pack(fill="x")
 
         self.nav = {}
         for key, icon in (("抓字幕", "●  一键抓字幕"), ("Cookie", "●  Cookie 设置"),
@@ -768,6 +986,7 @@ class App:
         about = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=30)
         about.pack(side="bottom", fill="x", padx=12)
         about.pack_propagate(False)
+        self._about_btn = about
         about_lb = tk.Label(about, text="○  关于", font=(FONT, 9),
                             bg=C["sidebar"], fg="#94A3B8", anchor="center")
         about_lb.pack(fill="both", padx=14)
@@ -807,17 +1026,19 @@ class App:
     def _about_close(self, top, final=False):
         if getattr(top, "_about_closing", False) and not final:
             return
-        # 关闭也走中心缩回动画，与弹出、收款码展开/收起共用 ANIM_DUR
-        if not final and getattr(top, "_about_zoom", None) is not None:
+        # 关闭反向缩回「关于」入口（每次重算入口当前屏幕坐标，主窗移动后也对得上）
+        flight = getattr(top, "_about_flight", None)
+        if not final and flight is not None:
             top._about_closing = True
             try:
                 top.after_cancel(getattr(top, "_about_anim", None))
             except Exception:
                 pass
-            apply_zoom, clear_zoom = top._about_zoom
-            start_s = top._about_zoom_state["s"]
+            flight["refresh_origin"]()
+            flight["apply"](1.0)
+            start_p = flight["state"]["p"]
             run_anim(top, "_about_zoom_anim", ANIM_DUR,
-                     lambda e: apply_zoom(start_s + (0.02 - start_s) * e),
+                     lambda e: flight["apply"](start_p * (1.0 - e)),
                      on_done=lambda: self._about_close(top, final=True))
             return
         try:
@@ -860,26 +1081,44 @@ class App:
         ABOUT_LINK = "#60A5FA"        # 深底上的链接蓝
         ABOUT_LINK_HOVER = "#93C5FD"
         ABOUT_OK = "#4ADE80"          # 深底上的提示绿
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        center_x = self.root.winfo_rootx() + self.root.winfo_width() // 2
-        center_y = self.root.winfo_rooty() + self.root.winfo_height() // 2
-        x = max(0, min(center_x - W // 2, max(0, sw - W)))
-        y = max(4, min(center_y - H_EXPANDED // 2, max(4, sh - H_EXPANDED - 4)))
+        # 起点 = 侧栏「关于」入口；终点 = 主窗口外框中心，用户移动主窗后每次点击现算
+        wa = _work_area()
+        mr = _win_rect(self.root)
+        tx = (mr[0] + mr[2]) // 2
+        ty = (mr[1] + mr[3]) // 2
+        card_x = max(wa[0], min(tx - W // 2, wa[2] - W))
+        card_y = max(wa[1], min(ty - H_EXPANDED // 2, wa[3] - H_EXPANDED))
+        PAD = (H_EXPANDED - H_COLLAPSED) // 2  # 收起态卡片下移量，底部收款码被自然裁掉
+        SW, SH = 150, 30  # 「关于」入口宽高，作为视觉投射起点
+        about_entry = getattr(self, "_about_btn", None)
+        if about_entry is not None and about_entry.winfo_exists():
+            br = _win_rect(about_entry)
+            origin_sx, origin_sy = (br[0] + br[2]) // 2, (br[1] + br[3]) // 2
+        else:
+            origin_sx, origin_sy = wa[0] + 100, wa[3] - 30
 
-        # 窗口本体全程固定居中、零 move / 零 resize：展开动画只在内部移动卡片与透明遮罩，
-        # 从根源避开 Windows 移动窗口时的位图滚动横条；视觉仍是上下对称居中撑开
+        # 透明外接浮层覆盖「关于」起点与最终卡片；浮层本体零 move / 零 resize，
+        # 只移动内部卡片 + 四块透明遮罩裁出可见区，避开 Windows 窗口缩放的黑横条/撕裂
+        ov_x = max(wa[0], min(origin_sx - SW // 2, card_x) - 8)
+        ov_y = max(wa[1], min(origin_sy - SH // 2, card_y) - 8)
+        ov_r = min(wa[2], max(origin_sx + SW // 2, card_x + W) + 8)
+        ov_b = min(wa[3], max(origin_sy + SH // 2, card_y + H_EXPANDED) + 8)
+        OW, OH = max(1, ov_r - ov_x), max(1, ov_b - ov_y)
+        local_origin = [origin_sx - ov_x, origin_sy - ov_y]
+        card_l, card_t = card_x - ov_x, card_y - ov_y
+
         top.overrideredirect(True)
         top.configure(bg=TRANSPARENT)
         try:
             top.attributes("-transparentcolor", TRANSPARENT)
         except tk.TclError:
             pass
-        top.geometry("%dx%d+%d+%d" % (W, H_EXPANDED, x, y))
+        top.geometry("%dx%d+%d+%d" % (OW, OH, ov_x, ov_y))
         top.protocol("WM_DELETE_WINDOW", lambda: self._about_close(top))
         top.bind("<Escape>", lambda e: self._about_close(top))
         top._photos = []
 
-        # 卡片（含自绘标题栏）固定为展开高度，随 pad 在固定窗口内上下对称露出
+        # 卡片（含自绘标题栏）固定为展开高度，动画期间只改 place 坐标，零重排
         card = tk.Frame(top, bg=ABOUT_BG, width=W, height=H_EXPANDED,
                         highlightthickness=1, highlightbackground=ABOUT_EDGE)
         card.pack_propagate(False)
@@ -901,39 +1140,55 @@ class App:
         outer.pack(fill="x")
         outer.pack_propagate(False)
         mask_bottom = tk.Frame(top, bg=TRANSPARENT)
-        # 弹出/关闭的中心缩放遮罩：窗口本体零 move / 零 resize，四块透明色遮罩
-        # 从中心裁出一个小矩形并放大到全卡，避开 Windows 缩放窗口时的位图撕裂
+        # 连贯投射：可见矩形从「关于」入口出发，边移动边放大到主窗口中心；
+        # 四块透明遮罩负责裁切，浮层本体零 move / 零 resize，无黑横条
         zm = {k: tk.Frame(top, bg=TRANSPARENT)
               for k in ("top", "bottom", "left", "right")}
         for w in zm.values():
             w.tkraise()
-        top._about_zoom_state = {"s": 0.02}
+        flight = {"p": 0.0}
 
-        def set_zoom(s):
-            s = max(0.02, min(1.0, s))
-            vw = max(2, int(W * s))
-            vh = max(2, int(H_EXPANDED * s))
-            vx = (W - vw) // 2
-            vy = (H_EXPANDED - vh) // 2
-            zm["top"].place(x=0, y=0, width=W, height=vy)
-            zm["bottom"].place(x=0, y=vy + vh, width=W, height=H_EXPANDED - vy - vh)
-            zm["left"].place(x=0, y=vy, width=vx, height=vh)
-            zm["right"].place(x=vx + vw, y=vy, width=W - vx - vw, height=vh)
-            top._about_zoom_state["s"] = s
+        def set_flight(p):
+            p = max(0.0, min(1.0, p))
+            vx0 = local_origin[0] - SW / 2
+            vy0 = local_origin[1] - SH / 2
+            vx = vx0 + (card_l - vx0) * p
+            vy = vy0 + (card_t + PAD - vy0) * p
+            vw = SW + (W - SW) * p
+            vh = SH + (H_COLLAPSED - SH) * p
+            vx_i, vy_i = int(round(vx)), int(round(vy))
+            vw_i, vh_i = max(2, int(round(vw))), max(2, int(round(vh)))
+            # 卡片左上角贴合可见矩形左上角：起点露出「关于 YB Scribe」标题条，
+            # 终点与 set_reveal(H_COLLAPSED) 像素一致（收款码被下移+底遮罩裁掉）
+            card.place(x=vx_i, y=vy_i)
+            zm["top"].place(x=0, y=0, width=OW, height=max(0, vy_i))
+            zm["bottom"].place(x=0, y=vy_i + vh_i, width=OW, height=max(0, OH - vy_i - vh_i))
+            zm["left"].place(x=0, y=vy_i, width=max(0, vx_i), height=vh_i)
+            zm["right"].place(x=vx_i + vw_i, y=vy_i,
+                              width=max(0, OW - vx_i - vw_i), height=vh_i)
+            flight["p"] = p
 
-        def clear_zoom():
+        def clear_flight():
             for w in zm.values():
                 w.place_forget()
-            top._about_zoom_state["s"] = 1.0
+            flight["p"] = 1.0
 
-        top._about_zoom = (set_zoom, clear_zoom)
+        def refresh_origin():
+            b = getattr(self, "_about_btn", None)
+            if b is not None and b.winfo_exists():
+                br = _win_rect(b)
+                local_origin[0] = max(0, min((br[0] + br[2]) // 2 - ov_x, OW))
+                local_origin[1] = max(0, min((br[1] + br[3]) // 2 - ov_y, OH))
+
+        top._about_flight = {"apply": set_flight, "refresh_origin": refresh_origin, "state": flight}
         reveal = {"h": H_COLLAPSED}
 
         def set_reveal(h):
             h = max(TITLE_H + 40, min(H_EXPANDED, int(h)))
             pad = max(0, (H_EXPANDED - h) // 2)
-            card.place(x=0, y=pad)
-            mask_bottom.place(x=0, y=pad + h, relwidth=1, height=max(0, H_EXPANDED - pad - h))
+            card.place(x=card_l, y=card_t + pad)
+            bot_y = card_t + pad + h
+            mask_bottom.place(x=card_l, y=bot_y, width=W, height=max(0, OH - bot_y))
             reveal["h"] = h
 
         def animate_to(target, on_done=None):
@@ -1052,9 +1307,10 @@ class App:
             animate_to(H_EXPANDED if state["open"] else H_COLLAPSED)
 
         set_reveal(H_COLLAPSED)
-        set_zoom(0.02)
+        set_flight(0.0)
         run_anim(top, "_about_zoom_anim", ANIM_DUR,
-                 lambda e: set_zoom(e), on_done=clear_zoom)
+                 lambda e: set_flight(e),
+                 on_done=lambda: (clear_flight(), set_reveal(H_COLLAPSED)))
         top.grab_set()
         top.focus_set()
 
