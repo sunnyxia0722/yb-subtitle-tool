@@ -26,7 +26,7 @@ CONFIG_FILE = os.path.join(BASE, "运行环境", "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
 _YTDLP_VER_CACHE = {"text": "", "ts": 0.0}   # yt-dlp 版本号缓存，避免切设置页同步起子进程卡界面
-# 图标 v0.14 定稿：只读引用交付包内 .ico，不复制、不改色、不重画
+# 图标 v0.61 定稿：只读引用交付包内 .ico，不复制、不改色、不重画
 FINAL_ICON = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
               r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
 
