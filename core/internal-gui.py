@@ -14,6 +14,7 @@ import zlib
 import base64
 import struct
 import ctypes
+import traceback
 from ctypes import wintypes
 import queue
 import threading
@@ -101,6 +102,38 @@ def _ease_in_out(t):
     return 4 * t ** 3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
 
 
+CRASH_LOG = os.path.join(BASE, "日志", "崩溃记录.txt")
+
+
+def record_crash(kind, exc):
+    """任何界面回调异常都落盘到包内日志，绝不把主窗口静默带崩。"""
+    try:
+        os.makedirs(os.path.dirname(CRASH_LOG), exist_ok=True)
+        with open(CRASH_LOG, "a", encoding="utf-8") as f:
+            f.write("\n--- %s %s ---\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), kind))
+            traceback.print_exception(type(exc), exc, exc.__traceback__, file=f)
+        if os.path.getsize(CRASH_LOG) > 200 * 1024:
+            with open(CRASH_LOG, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.read()[-100 * 1024:]
+            with open(CRASH_LOG, "w", encoding="utf-8") as f:
+                f.write(tail)
+    except Exception:
+        pass
+
+
+def install_crash_logger():
+    """兜底捕获 Tk 回调与未捕获异常，写入「日志/崩溃记录.txt」。"""
+    def tk_exc(self, etype, exc, tb):
+        record_crash("Tk 回调异常", exc)
+
+    def py_exc(etype, exc, tb):
+        record_crash("未捕获异常", exc)
+        sys.__excepthook__(etype, exc, tb)
+
+    tk.Tk.report_callback_exception = tk_exc
+    sys.excepthook = py_exc
+
+
 def run_anim(win, slot, dur, apply, on_done=None):
     """时间驱动 cubic ease-in-out：起步柔、中段顺、收尾稳；慢帧自动追进度，不排队堆积。"""
     try:
@@ -110,12 +143,15 @@ def run_anim(win, slot, dur, apply, on_done=None):
     t0 = time.perf_counter()
 
     def frame():
-        t = min(1.0, (time.perf_counter() - t0) / dur)
-        apply(_ease_in_out(t))
-        if t < 1.0:
-            setattr(win, slot, win.after(16, frame))
-        elif on_done:
-            on_done()
+        try:
+            t = min(1.0, (time.perf_counter() - t0) / dur)
+            apply(_ease_in_out(t))
+            if t < 1.0:
+                setattr(win, slot, win.after(16, frame))
+            elif on_done:
+                on_done()
+        except Exception as exc:
+            record_crash("动画回调异常", exc)
 
     setattr(win, slot, win.after(16, frame))
 
@@ -317,7 +353,10 @@ def _setup_frameless_window(win):
         WS_EX_APPWINDOW = 0x00040000
         WS_EX_TOOLWINDOW = 0x00000080
         SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0004, 0x0020
-        style = get_long(hwnd, GWL_STYLE) | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        # 只保留可缩放厚边框，必须清掉 WS_SYSMENU：否则左上角 48px 图标位置会叠上
+        # Windows 系统菜单热区，单击弹「关闭」菜单、双击直接把软件关掉。
+        # 最小化/最大化/关闭已由自绘标题栏提供，Alt+F4 仍走 WM_DELETE_WINDOW。
+        style = (get_long(hwnd, GWL_STYLE) | WS_THICKFRAME) & ~(WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
         set_long(hwnd, GWL_STYLE, style)
         exstyle = (get_long(hwnd, GWL_EXSTYLE) | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
         set_long(hwnd, GWL_EXSTYLE, exstyle)
@@ -791,6 +830,7 @@ class LogTee:
 
 class App:
     def __init__(self, root):
+        install_crash_logger()
         self.root = root
         self.root.title("YB Scribe · YouTube / B站 字幕与文案提取")
         try:
