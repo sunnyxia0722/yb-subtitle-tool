@@ -259,6 +259,98 @@ def apply_native_dark_caption(win):
         pass
 
 
+def _dib_to_png(dib):
+    """32-bit BGRA DIB（bottom-up）-> RGBA PNG bytes，纯标准库，像素原样不缩放。"""
+    import struct
+    import zlib
+
+    bi_size, w, bi_h, planes, bpp, comp = struct.unpack_from("<IiiHHI", dib, 0)
+    h = bi_h // 2
+    if bi_size < 40 or bpp != 32 or comp != 0 or w <= 0 or h <= 0:
+        return None
+    stride = w * 4
+    xor = dib[bi_size:bi_size + stride * h]
+    if len(xor) < stride * h:
+        return None
+    raw = bytearray()
+    for y in range(h - 1, -1, -1):
+        row = xor[y * stride:(y + 1) * stride]
+        rgba = bytearray(w * 4)
+        rgba[0::4] = row[2::4]
+        rgba[1::4] = row[1::4]
+        rgba[2::4] = row[0::4]
+        rgba[3::4] = row[3::4]
+        raw.append(0)  # PNG filter: None
+        raw.extend(rgba)
+
+    def _chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + _chunk(b"IEND", b""))
+
+
+def sidebar_icon_photo(size=128):
+    """侧栏大图标：只读取同目录 YBScribe.exe 内嵌定稿 128px 帧，原像素显示。
+
+    直接读 exe 资源而不是外部 .ico，脱离图标交付包仍是定稿原图；不重画、不改色、
+    不缩放，避免 16px 小图标四元素糊成一团。无 exe 或读取失败时返回 None 静默降级。
+    """
+    try:
+        import ctypes
+        import struct
+        from ctypes import wintypes
+
+        exe = os.path.join(BASE, "YBScribe.exe")
+        if not os.path.isfile(exe):
+            return None
+        k32 = ctypes.windll.kernel32
+        k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+        k32.LoadLibraryExW.restype = wintypes.HMODULE
+        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+        k32.FindResourceW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
+        k32.FindResourceW.restype = wintypes.HANDLE
+        k32.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+        k32.LoadResource.restype = wintypes.HGLOBAL
+        k32.LockResource.argtypes = [wintypes.HGLOBAL]
+        k32.LockResource.restype = ctypes.c_void_p
+        k32.SizeofResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+        k32.SizeofResource.restype = wintypes.DWORD
+
+        def _res(h, rid, rtype):
+            hr = k32.FindResourceW(h, ctypes.c_void_p(rid), ctypes.c_void_p(rtype))
+            if not hr:
+                return None
+            hg = k32.LoadResource(h, hr)
+            return ctypes.string_at(k32.LockResource(hg), k32.SizeofResource(h, hr))
+
+        h = k32.LoadLibraryExW(exe, None, 0x00000002)  # LOAD_LIBRARY_AS_DATAFILE
+        if not h:
+            return None
+        try:
+            grp = _res(h, 1, 14)  # RT_GROUP_ICON
+            if not grp:
+                return None
+            frames = {}
+            cnt = struct.unpack_from("<H", grp, 4)[0]
+            for i in range(cnt):
+                w, hh, cc, rs, pl, bpp, sz, eid = struct.unpack_from("<BBBBHHIH", grp, 6 + 14 * i)
+                frames[w or 256] = eid
+            rid = frames.get(size)
+            if rid is None:
+                return None
+            dib = _res(h, rid, 3)  # RT_ICON
+        finally:
+            k32.FreeLibrary(h)
+        png = _dib_to_png(dib) if dib else None
+        return tk.PhotoImage(data=png) if png else None
+    except Exception:
+        return None
+
+
 def center_on_screen(win, width, height):
     """启动时把窗口精确摆在可用桌面正中（不含任务栏），不记忆位置。
 
@@ -892,12 +984,18 @@ class App:
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
 
+        # 侧栏内容统一左缘：与大图标左缘对齐（x≈64，128px 图标右侧仍留 8px 余量）
+        SIDE_LEFT = 64
+
         head = tk.Frame(side, bg=C["sidebar"])
-        head.pack(fill="x", padx=20, pady=(26, 22))
-        tk.Label(head, text="YB Scribe", font=(FONT, 18, "bold"),
-                 bg=C["sidebar"], fg="#FFFFFF").pack(anchor="w")
+        head.pack(fill="x", pady=(4, 16))
+        self.side_icon = sidebar_icon_photo(128)
+        if self.side_icon is not None:
+            tk.Label(head, image=self.side_icon, bg=C["sidebar"]).pack(anchor="w", padx=(SIDE_LEFT, 0))
+        tk.Label(head, text="YB Scribe", font=(FONT, 16, "bold"),
+                 bg=C["sidebar"], fg="#FFFFFF").pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(8, 0))
         tk.Label(head, text="YouTube / B站 文字稿", font=(FONT, 9),
-                 bg=C["sidebar"], fg="#94A3B8").pack(anchor="w", pady=(4, 0))
+                 bg=C["sidebar"], fg="#94A3B8").pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(4, 0))
 
         self.nav = {}
         for key, icon in (("抓字幕", "●  一键抓字幕"), ("Cookie", "●  Cookie 设置"),
@@ -907,7 +1005,7 @@ class App:
             f.pack(fill="x", padx=12, pady=2)
             f.pack_propagate(False)
             lb = tk.Label(f, text=icon, font=(FONT, 10), bg=C["sidebar"], fg=C["side_text"], anchor="w")
-            lb.pack(fill="both", padx=14)
+            lb.pack(fill="both", padx=(SIDE_LEFT - 12, 8))
             for w in (f, lb):
                 w.bind("<Button-1>", lambda e, k=key: self.show_page(k))
             self.nav[key] = (f, lb)
@@ -924,7 +1022,7 @@ class App:
             w.bind("<Leave>", lambda e, b=about_lb: b.configure(fg="#94A3B8"))
 
         tk.Label(side, text="绿色解压版 · 数据全在包内", font=(FONT, 8),
-                 bg=C["sidebar"], fg="#64748B").pack(side="bottom", pady=14, anchor="w", padx=20)
+                 bg=C["sidebar"], fg="#64748B").pack(side="bottom", pady=14, anchor="w", padx=(SIDE_LEFT, 0))
 
         self.content = tk.Frame(self.root, bg=C["bg"])
         self.content.pack(side="right", fill="both", expand=True)
