@@ -7,6 +7,7 @@ YB Scribe 桌面界面（tkinter，零新增依赖，绿色解压包）
 import os
 import re
 import sys
+import base64
 import json
 import glob
 import time
@@ -195,18 +196,24 @@ def apply_exact_window_icon(win):
         pass
 
 
-def apply_titlebar_badge(win):
-    """标题栏左上角放一枚手绘 16px 单色「Y」标志，任务栏与 Alt+Tab 仍用定稿图标。
+# 标题栏左上角 16px 简化标志（用户选定 B 档）：严格从 v0.64 B 定稿大图标 256px 帧
+# 裁出左下红底白 Y + 右下浅蓝底青蓝 B 的原像素，去掉上排两元素与中间箭头，
+# 紧裁后按 7×15 框等比居中缩放（0.5px 边距）。固化为 32bpp BGRA DIB，
+# 仅作 ICON_SMALL 使用，不依赖 PIL/外部图标，不改定稿 ICO 与 ICON_BIG。
+_TITLE_BADGE_DIB_B64 = (
+    "KAAAABAAAAAgAAAAAQAgAAAAAABABAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8EBP//AAD//5aW////////lpb//wAA//8EBP//AAD///3j0//949P//ePT//3j0//949P//ePT//3j0//949P/BAT//wAA//+Wlv///////5aW//8AAP//BAT//wAA///949P//ePT//3j0//949P//ePT//3j0//949P//ePT/wQE//8AAP//l5f///////+Xl///AAD//wQE//8AAP///+fh/+e7Uf/XnwH/2KIA/96tJ//xzpD//+be//3j0/8EBP//AAD//5eX////////l5f//wAA//8EBP//AAD////m3f/hsS//1ZwA/+zFcP/iszj/158A/+i9V//949P/AgL//wAA//+3t////////7i4//8AAP//AgL//wAA///949P/7MVx/9unF//11aX/7sh7/9adAP/XoAD//ePT/wAA//8SEv//6+v////////s7P//ExP//wAA//8AAP///ePS///t9P/isjL/1Z0A/9ihAP/hsTT/9NSi//3j0/8AAP//QED////////x8f///////0JC//8AAP//AAD///vgyv/y0Jb/8tCW//XUpv/42rj//uXY///m3v/949P/AAD//3x8////////n5////////9/f///AAD//wAA///z0Zr/1p0A//fZs///6ef//uTX//3j0v/94tD//ePT/wAA//+4uP///////01N////////vr7//wAA//8AAP//7sh7/9mjAv/53L7//eTW//3i0P/949P//ePT//3j0/8REf//7e3//+rq//8REf//4eH///Hx//8UFP//AAD//+i+Wf/apAT/++DK//7k1v/949L//ePT//3j0//949P/QkL////////Cwv//AAD//7i4////////R0f//wAA///jtTv/2qUI//vgyf/+5Nb//ePS//3j0//949P//ePT/4GB////////lJT//wAA//+Kiv///////4iI//8AAP//26YM/9qlCf/74Mr//uTW//3j0v/949P//ePT//3j0//ExP///////2Nj//8AAP//W1v////////Ly///AAD//+i9Vv/friX/+9/H//7k1v/949L//ePT//3j0//949P/9PT///////84OP//AAD//zEx////////+Pj//wAA///949P//ePT//3j0//949P//ePT//3j0//949P//ePT/wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+)
 
-    定稿 128px 图标含红/浅蓝/白/蓝四色与四个图形，压到 16px 标题栏会糊成一团；
-    但 Windows 原生标题栏固定为小图标预留约 28px，隐藏图标也收不回这段留白。
-    按 Fluent/Windows App SDK 惯例单独配一枚极简单色 16px 标志填补标准图标位：
-    纯像素手绘（不依赖字体/PIL），蓝底圆角 + 白色 Y，含完整 AND 掩码防黑角。
+
+def apply_titlebar_badge(win):
+    """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
+
+    从 v0.64 B 定稿大图标原像素裁出左下 Y 与右下 B 拼合，不重画字形；
+    Windows 原生标题栏固定为小图标预留约 28px，用它填补标准图标位。
     只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；不改窗口样式、不碰客户区坐标。
     """
     try:
         import ctypes
-        import struct
         from ctypes import wintypes
 
         u32 = ctypes.windll.user32
@@ -216,36 +223,8 @@ def apply_titlebar_badge(win):
         u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u32.SendMessageW.restype = wintypes.LPARAM
 
-        n = 16
-        blue = bytes((0xEB, 0x63, 0x25, 0xFF))    # BGRA -> #2563EB，与侧栏高亮蓝呼应
-        white = bytes((0xFF, 0xFF, 0xFF, 0xFF))
-        clear = bytes((0, 0, 0, 0))
-        inset = {0: 3, 1: 2, 2: 1, 13: 1, 14: 2, 15: 3}
-        y_arms = {
-            3: (4, 5, 10, 11), 4: (5, 6, 9, 10), 5: (6, 7, 8, 9),
-            6: (7, 8), 7: (7, 8), 8: (7, 8), 9: (7, 8),
-            10: (7, 8), 11: (7, 8), 12: (7, 8),
-        }
-        xor_rows, and_rows = [], []
-        for y in range(n):
-            left = inset.get(y, 0)
-            right = n - inset.get(y, 0)
-            arms = y_arms.get(y, ())
-            row = bytearray()
-            mask = bytearray(4)  # 16px -> 2 字节，按 4 字节对齐
-            for x in range(n):
-                inside = left <= x < right
-                row += white if x in arms else (blue if inside else clear)
-                if not inside:
-                    mask[x // 8] |= 0x80 >> (x % 8)  # AND mask=1 表示透明
-            xor_rows.append(bytes(row))
-            and_rows.append(bytes(mask))
-        # DIB 像素自底向上
-        xor = b"".join(reversed(xor_rows))
-        and_mask = b"".join(reversed(and_rows))
-        dib = (struct.pack("<IiiHHIIiiII", 40, n, n * 2, 1, 32, 0,
-                           len(xor) + len(and_mask), 0, 0, 0, 0) + xor + and_mask)
-        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, n, n, 0)
+        dib = base64.b64decode(_TITLE_BADGE_DIB_B64)
+        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 16, 16, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
     except Exception:
