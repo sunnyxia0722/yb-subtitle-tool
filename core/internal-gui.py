@@ -259,6 +259,115 @@ def apply_native_dark_caption(win):
         pass
 
 
+_CAPTION_EXTEND = {}
+
+
+def extend_client_to_caption(win):
+    """把 Tk 客户区向上顶到原生标题栏区域，并隐藏标题文字。
+
+    参考 Microsoft「使用 DWM 的自定义窗口框架」：保留 WS_CAPTION / WS_THICKFRAME，
+    DWM 继续绘制阴影与系统最小化/最大化/关闭按钮；仅用 WM_NCCALCSIZE 把客户区
+    顶到窗口上沿，并在 WM_NCHITTEST 中按启动时实测的原生按钮热区返回对应 HT 值。
+    这样侧栏大图标可以顶到窗口最上沿，同时保留系统拖动、贴靠和三个按钮，
+    不需要自绘按钮、不改窗口样式、不动系统菜单热区。
+
+    返回原生的标题栏高度（像素），供内容区预留同色顶条。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    u32 = ctypes.windll.user32
+    GWLP_WNDPROC = -4
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_DESTROY = 0x0083, 0x0084, 0x0002
+    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER = 0x0020, 0x0002, 0x0001, 0x0004
+    HTCAPTION, HTMINBUTTON, HTMAXBUTTON, HTCLOSE, HTBORDER = 2, 8, 9, 20, 11
+    LRESULT = ctypes.c_ssize_t
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class NCCALCSIZE_PARAMS(ctypes.Structure):
+        _fields_ = [("rgrc", RECT * 3), ("lppos", ctypes.c_void_p)]
+
+    u32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    u32.SetWindowLongPtrW.restype = ctypes.c_void_p
+    u32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+                                    wintypes.WPARAM, wintypes.LPARAM]
+    u32.CallWindowProcW.restype = LRESULT
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+    hwnd = int(win.frame(), 16)
+    if not hwnd:
+        return 0
+    win.update_idletasks()
+    wr = RECT()
+    u32.GetWindowRect(hwnd, ctypes.byref(wr))
+    caption_h = max(0, win.winfo_rooty() - wr.top)
+    if caption_h <= 0:
+        return 0
+
+    # 挂钩前只读扫描原生按钮热区，记录各按钮起点距窗口右缘的距离（适配 DPI/主题）
+    W = wr.right - wr.left
+    offs = {}
+    prev = None
+    for dx in range(max(0, W - 200), W):
+        ht = u32.SendMessageW(hwnd, WM_NCHITTEST, 0,
+                              ((wr.top + min(14, caption_h // 2)) << 16) | (wr.left + dx))
+        if ht != prev:
+            if ht in (HTMINBUTTON, HTMAXBUTTON, HTCLOSE, HTBORDER):
+                offs[ht] = W - dx
+            prev = ht
+    if not (HTMINBUTTON in offs and HTMAXBUTTON in offs and HTCLOSE in offs):
+        return 0  # 系统按钮布局异常时静默放弃，保持原生标题栏
+
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT,
+                                 wintypes.WPARAM, wintypes.LPARAM)
+    orig = u32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, None)
+    state = {"offs": offs, "caption_h": caption_h, "orig": orig}
+
+    @WNDPROC
+    def proc(h, msg, w, l):
+        if msg == WM_NCCALCSIZE and w:
+            r = RECT()
+            u32.GetWindowRect(h, ctypes.byref(r))
+            p = ctypes.cast(l, ctypes.POINTER(NCCALCSIZE_PARAMS)).contents
+            p.rgrc[0].top = r.top
+            return 0
+        if msg == WM_NCHITTEST:
+            res = u32.CallWindowProcW(orig, h, msg, w, l)
+            r = RECT()
+            u32.GetWindowRect(h, ctypes.byref(r))
+            ww = r.right - r.left
+            x = ctypes.c_short(l & 0xFFFF).value
+            y = ctypes.c_short((l >> 16) & 0xFFFF).value
+            dy = y - r.top
+            if 0 <= dy < state["caption_h"]:
+                off = ww - (x - r.left)
+                o = state["offs"]
+                if off <= o[HTMINBUTTON] and off > o[HTMAXBUTTON]:
+                    return HTMINBUTTON
+                if off <= o[HTMAXBUTTON] and off > o[HTCLOSE]:
+                    return HTMAXBUTTON
+                if off <= o[HTCLOSE] and off > o.get(HTBORDER, 8):
+                    return HTCLOSE
+                if HTBORDER in o and off <= o[HTBORDER]:
+                    return HTBORDER
+                return HTCAPTION
+            return res
+        if msg == WM_DESTROY:
+            u32.SetWindowLongPtrW(h, GWLP_WNDPROC, orig)
+        return u32.CallWindowProcW(orig, h, msg, w, l)
+
+    _CAPTION_EXTEND["proc"] = proc  # 保持回调存活
+    u32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(proc, ctypes.c_void_p))
+    u32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)
+    return caption_h
+
+
 def _dib_to_png(dib):
     """32-bit BGRA DIB（bottom-up）-> RGBA PNG bytes，纯标准库，像素原样不缩放。"""
     import struct
@@ -873,12 +982,15 @@ class LogTee:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("YB Scribe · YouTube / B站 字幕与文案提取")
+        # 标题栏文字完全不显示：侧栏顶部 128px 定稿图标直接顶到窗口最上沿
+        self.root.title("")
         try:
             if os.path.isfile(FINAL_ICON):
                 self.root.iconbitmap(FINAL_ICON)
         except tk.TclError:
             pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
+        self.root.update_idletasks()
+        self.caption_h = extend_client_to_caption(self.root)
         center_on_screen(self.root, 1060, 780)
         apply_exact_window_icon(self.root)
         hide_titlebar_icon(self.root)
@@ -1032,6 +1144,12 @@ class App:
 
         self.content = tk.Frame(self.root, bg=C["bg"])
         self.content.pack(side="right", fill="both", expand=True)
+        # 客户区已上延覆盖标题栏：右侧顶部留出同色深色条托住系统按钮，正文从原位置开始
+        cap_h = getattr(self, "caption_h", 0)
+        if cap_h > 0:
+            cap = tk.Frame(self.content, bg=C["sidebar"], height=cap_h)
+            cap.pack(side="top", fill="x")
+            cap.pack_propagate(False)
 
     def show_page(self, key):
         self.current_page = key
