@@ -980,15 +980,15 @@ class App:
 
     # ---------- 主框架 ----------
     def _build_shell(self):
-        side = tk.Frame(self.root, bg=C["sidebar"], width=200)
+        # 侧栏宽度 = 142：砍掉原 200px 左侧那条 58px 空黑边，内容紧贴新左缘
+        SIDE_W = 142
+        SIDE_LEFT = 8
+        side = tk.Frame(self.root, bg=C["sidebar"], width=SIDE_W)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
 
-        # 侧栏内容统一左缘：与大图标左缘对齐（x≈64，128px 图标右侧仍留 8px 余量）
-        SIDE_LEFT = 64
-
         head = tk.Frame(side, bg=C["sidebar"])
-        head.pack(fill="x", pady=(4, 16))
+        head.pack(fill="x", pady=(4, 14))
         self.side_icon = sidebar_icon_photo(128)
         if self.side_icon is not None:
             tk.Label(head, image=self.side_icon, bg=C["sidebar"]).pack(anchor="w", padx=(SIDE_LEFT, 0))
@@ -1002,20 +1002,20 @@ class App:
                           ("字幕目录", "●  字幕目录"), ("歌词对齐", "●  歌词时间轴对齐"),
                           ("设置", "●  设置")):
             f = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=42)
-            f.pack(fill="x", padx=12, pady=2)
+            f.pack(fill="x", padx=6, pady=2)
             f.pack_propagate(False)
             lb = tk.Label(f, text=icon, font=(FONT, 10), bg=C["sidebar"], fg=C["side_text"], anchor="w")
-            lb.pack(fill="both", padx=(SIDE_LEFT - 12, 8))
+            lb.pack(fill="both", padx=(SIDE_LEFT - 6, 4))
             for w in (f, lb):
                 w.bind("<Button-1>", lambda e, k=key: self.show_page(k))
             self.nav[key] = (f, lb)
 
         about = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=30)
-        about.pack(side="bottom", fill="x", padx=12)
+        about.pack(side="bottom", fill="x", padx=6)
         about.pack_propagate(False)
         about_lb = tk.Label(about, text="○  关于", font=(FONT, 9),
                             bg=C["sidebar"], fg="#94A3B8", anchor="center")
-        about_lb.pack(fill="both", padx=14)
+        about_lb.pack(fill="both", padx=8)
         for w in (about, about_lb):
             w.bind("<Button-1>", lambda e: self.show_about())
             w.bind("<Enter>", lambda e, b=about_lb: b.configure(fg="#FFFFFF"))
