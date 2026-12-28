@@ -196,43 +196,44 @@ def apply_exact_window_icon(win):
         pass
 
 
-# 标题栏左上角 16px 简化标志（Y/B · 中间版构图 + 48px 高清源）：
-# 构图沿用用户确认的中间版（严格 8+8 红/浅蓝正方形，Y/B 6x12 等比等高居中、四周 1px 留白），
-# 字形取定稿 256px 帧 white Y (35,131,88,238) / blue B (167,131,236,238) 的高分辨率抗锯齿轮廓，
-# 生成 256x256 母版再缩到 48x48 32bpp DIB（zlib 压缩固化），交给 Windows 高质量缩至标题栏小图标，
-# 边缘比原生 16px 像素格更顺滑、无块状台阶。只替换 ICON_SMALL，
-# 不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
+# 标题栏左上角 16px 简化标志（Y/B · 定稿原字形等比缩放版）：
+# 不再重画或改造字形：直接取 v0.64 B 定稿 256px 帧左下白 Y (34,131,88,238, 55x108)
+# 与右下蓝 B (167,131,235,238, 69x108) 的原像素，按同一缩放系数等比缩到高 180px
+# （Y 宽 92、B 宽 115，比例与定稿一致、等高自然成立），Y 居中左红半栏、B 居中右浅蓝半栏，
+# 合成 256x256 母版再缩到 48x48 32bpp DIB（zlib 压缩固化），交给 Windows 高质量缩至标题栏，
+# 无马赛克台阶、无二次变形。只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
 _TITLE_BADGE_DIB_B64 = (
-    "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"
+    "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"
+    "1Q=="
 )
 
 
 def apply_titlebar_badge(win):
     """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
 
-    中间版 Y/B 构图 + 48px 高清抗锯齿 DIB，Windows 高质量缩至标题栏 1:1 显示；
-    只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；不改窗口样式、不碰客户区坐标。
+    定稿 256px 帧 Y/B 原字形等比缩放（不重画、不拉伸）+ 48px 高清抗锯齿 DIB，
+    Windows 高质量缩至标题栏显示；只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；
+    不改窗口样式、不碰客户区坐标。
     """
     try:
         import ctypes
