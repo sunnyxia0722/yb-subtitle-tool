@@ -196,43 +196,29 @@ def apply_exact_window_icon(win):
         pass
 
 
-# 标题栏左上角 16px 简化标志（Y/B · 定稿原字形等比缩放版）：
-# 不再重画或改造字形：直接取 v0.64 B 定稿 256px 帧左下白 Y (34,131,88,238, 55x108)
-# 与右下蓝 B (167,131,235,238, 69x108) 的原像素，按同一缩放系数等比缩到高 180px
-# （Y 宽 92、B 宽 115，比例与定稿一致、等高自然成立），Y 居中左红半栏、B 居中右浅蓝半栏，
-# 合成 256x256 母版再缩到 48x48 32bpp DIB（zlib 压缩固化），交给 Windows 高质量缩至标题栏，
-# 无马赛克台阶、无二次变形。只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
+# 标题栏左上角 16px 简化标志（母版原样 · 原生 16px 直出）：
+# 用户确认「MASTER Y/B」为最终方案：取 v0.64 B 定稿 256px 帧左下白 Y (34,131,88,238, 55x108)
+# 与右下蓝 B (167,131,235,238, 69x108) 原像素，统一缩放系数等比放到高 180px（Y 92、B 115，
+# 天然等高不等宽、不拉伸），各自居中于红/浅蓝半栏合成 256x256 母版；
+# 母版 LANCZOS 直接降到 16x16 32bpp DIB 提交 HICON（zlib 压缩固化），Windows 标题栏 1:1 显示、
+# 与母版降采样结果逐像素一致；不再交 48px 让 Windows 二次缩放（实测 48px 会偏移发糊）。
+# 只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
 _TITLE_BADGE_DIB_B64 = (
-    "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"
-    "1Q=="
+    "eNqlk09Ik3EYx9+5LUKpdBYoHpoHoWPgUYigSzc9LgkCQSg8RNdK1sFb0CEEYQjZNvFQHkJCDymlQQqlrm3p1Ln/m25qWUGsvdun3/v+9q4t9dQPvu/vD8/n"
+    "9zzv8zy/S4qiNArZhUz6V1GuWpRjBhiyWKRMJrlvOqeyF/gCGR+F2ApqXNMqxcRnIb+uat5QLR+EHXFHOi5mqVIqRLF8j2GraWhI6i9fYD+4iRqZYWfuJtm3"
+    "t/i65CS/9UbEFBV8oIY/PJQyKQaf52Atwa/AU/wuhZBHYcNrJeQ+RW7h9hE+HJaq4deT/Fx2EnBZ2J27QSkdJjLZIfYKufn+Cq/NiYRUnamaT/Ft8Y5uH5m8"
+    "SHL6GuvPRRzjZzn89Ji6Omlrt0M+L9XeLs+aG2X82dnrrLtPE5/qJPbqMtl3/eQ3p0VOI3q9NFuHg8ro7ZVnF5p/Cz5KcqqDxOsrkM0JJlxVA1+FHxuDWAy2"
+    "t8HjKfPnS+z5g0Rf1JOZdeicGlsu94BPr7/x/6kUeL0wOirMduSZrQl2VxYIj4tcvb8neZ311/RPW5uMe2AA+vrkurW1REO9KPPSSzZEvvY/PDiR7+6GQgG6"
+    "uqCzU657eoqYzZCcf0JozMyB6BsysWN5t1v6bGkRMdvkemJC1WuzPXOXNZfm/77gj/c/OAgjI+j+tHwMD4PzEZxpUMmuLvL940N++J+J3tnSc/4vf5Jsjaro"
+    "/w3IRSgmQzXvrprX/Bp11GS1yjPj/ZXS2rs9ykr+/8YfJrTvZw=="
 )
 
 
 def apply_titlebar_badge(win):
     """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
 
-    定稿 256px 帧 Y/B 原字形等比缩放（不重画、不拉伸）+ 48px 高清抗锯齿 DIB，
-    Windows 高质量缩至标题栏显示；只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；
+    母版（定稿 256px 帧 Y/B 原字形等比缩放、居中半栏）经 LANCZOS 直接降到原生 16x16 DIB，
+    标题栏 1:1 显示，与母版降采样逐像素一致；只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；
     不改窗口样式、不碰客户区坐标。
     """
     try:
@@ -248,8 +234,8 @@ def apply_titlebar_badge(win):
         u32.SendMessageW.restype = wintypes.LPARAM
 
         dib = zlib.decompress(base64.b64decode(_TITLE_BADGE_DIB_B64))
-        # 48x48 高清抗锯齿源：Windows 高质量缩至标题栏小图标，边缘顺滑无块状台阶
-        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 48, 48, 0)
+        # 原生 16x16：标题栏 1:1 显示，避免 48px 交给 Windows 二次缩放产生偏移与模糊
+        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 16, 16, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
     except Exception:
