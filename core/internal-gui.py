@@ -196,39 +196,47 @@ def apply_exact_window_icon(win):
         pass
 
 
-# 标题栏左上角 16px 简化标志（Y/B · 定稿小帧原生版）：
-# 弃用从 256px 大图裁切再缩到 32px、交给 Windows 二次缩到 16px 的旧做法
-# （B 的细笔画在两次缩放后糊掉、变形）。改为直接取定稿 ICO 32px 手绘小帧的
-# 左下白 Y (5,17,11,30) 与右下蓝 B (22,17,29,30) 原字形，等比例缩到 6x12
-# 放进严格 8+8 红/浅蓝 16x16 正方形，四周 1px 留白、Y/B 等高居中；
-# 以原生 16x16 DIB 提交 HICON，标题栏 1:1 显示、与任务栏同样清晰。
-# 仅作 ICON_SMALL，不改定稿 ICO/侧栏/任务栏/Alt+Tab。
+# 标题栏左上角 16px 简化标志（Y/B · 中间版构图 + 48px 高清源）：
+# 构图沿用用户确认的中间版（严格 8+8 红/浅蓝正方形，Y/B 6x12 等比等高居中、四周 1px 留白），
+# 字形取定稿 256px 帧 white Y (35,131,88,238) / blue B (167,131,236,238) 的高分辨率抗锯齿轮廓，
+# 生成 256x256 母版再缩到 48x48 32bpp DIB（zlib 压缩固化），交给 Windows 高质量缩至标题栏小图标，
+# 边缘比原生 16px 像素格更顺滑、无块状台阶。只替换 ICON_SMALL，
+# 不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
 _TITLE_BADGE_DIB_B64 = (
-    "KAAAABAAAAAgAAAAAQAgAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j"
-    "0//949P//ePT//3j0/8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD///3j0//949P//ePT//3j0//949P//ePT//3j0//949P/AAD//wAA//9QUP//"
-    "3Nz//6Cg//8AAP//AgL//wAA///949P/7Md2/92oGv/friP/6L5e//bXrf/+5dr//ePT/wAA//8AAP//YWH////////AwP//AAD//wIC//8AAP///ePT/+S2"
-    "Rf/VmwD/3qwX/9qlGv/XnwH/575W//3j0/8AAP//AAD//1tb///9/f//trb//wAA//8CAv//AAD///3j0//jszv/1pwC//TUnf/84sz/3KgT/9OYAP/949P/"
-    "AAD//wAA//9dXf///////7u7//8AAP//AgL//wAA///949P/36wj/9aeAP/kuEv/5btY/9ihAP/ZoxX//ePT/wAA//8AAP//ior///39///j4///DAz//wEB"
-    "//8AAP///ePT/9qmCv/apQ//3Kge/9unIf/kuE7/9NSh//3j0/8AAP//AgL//9LS/////////////0FB//8AAP//AAD///3j0//XnwD/6L9f//vj0v/84Mj/"
-    "/+jg///n4v/949P/AAD//yEh///5+f//29v///7+//+Li///AQH//wAA///949P/1Z0C//DMif//7PH//eLT//3j0v/84c3//ePT/wAA//9eXv///////39/"
-    "///u7v//1NT//wAA//8AAP///ePT/9WdB//z0JX//ufd//vgyf/949P//ePU//3j0/8AAP//o6P///////8yMv//xsb///z8//8hIf//AAD///3j0//Xnwv/"
-    "9tam///n4f/84c7//ePU//3j0//949P/AAD//+Xl///39///BAT//5eX////////X1///wAA///949P/158L//XWpv//5+H//OHO//3j1P/949P//ePT/wAA"
-    "///8/P//ycn//wAA//9oaP//+/v//6Sk//8AAP///ePT/9iiDv/11aX//+fh//zhzv/949T//ePT//3j0/8AAP///////5ub//8AAP//Pz/////////39///"
-    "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"
+    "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"
 )
 
 
 def apply_titlebar_badge(win):
     """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
 
-    取自定稿 ICO 32px 手绘小帧的 Y/B 原字形（非 256px 大图缩放），
-    原生 16x16 DIB 1:1 提交给 Windows 标题栏，与任务栏小图标同样清晰；
+    中间版 Y/B 构图 + 48px 高清抗锯齿 DIB，Windows 高质量缩至标题栏 1:1 显示；
     只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；不改窗口样式、不碰客户区坐标。
     """
     try:
         import ctypes
+        import zlib
         from ctypes import wintypes
 
         u32 = ctypes.windll.user32
@@ -238,9 +246,9 @@ def apply_titlebar_badge(win):
         u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u32.SendMessageW.restype = wintypes.LPARAM
 
-        dib = base64.b64decode(_TITLE_BADGE_DIB_B64)
-        # 原生 16x16：标题栏 1:1 显示，不再经 Windows 二次缩放导致 B 糊/变形
-        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 16, 16, 0)
+        dib = zlib.decompress(base64.b64decode(_TITLE_BADGE_DIB_B64))
+        # 48x48 高清抗锯齿源：Windows 高质量缩至标题栏小图标，边缘顺滑无块状台阶
+        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 48, 48, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
     except Exception:
