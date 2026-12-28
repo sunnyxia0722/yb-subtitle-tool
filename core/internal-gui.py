@@ -115,6 +115,86 @@ def run_anim(win, slot, dur, apply, on_done=None):
     setattr(win, slot, win.after(16, frame))
 
 
+def apply_exact_window_icon(win):
+    """窗口图标精确用 YBScribe.exe 内嵌 24px/32px 帧，绕开 Tk iconbitmap 取 16px 简化帧的问题。
+
+    Tk 的 root.iconbitmap(.ico) 会把 ICO 内 16px 独立简化稿当作窗口 HICON，任务栏
+    显示的是放大后的粗体 Y/b 与粗电视，与桌面 32/48px 定稿风格割裂。这里直接从
+    同目录 exe 的 RT_ICON 读 24px（任务栏校准帧）与 32px（大图标）DIB，生成 HICON
+    分别设为 ICON_SMALL / ICON_BIG；脱离图标交付包也能跨机生效。
+    """
+    try:
+        import ctypes
+        import struct
+        from ctypes import wintypes
+
+        exe = os.path.join(BASE, "YBScribe.exe")
+        if not os.path.isfile(exe):
+            return
+        k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+        k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+        k32.LoadLibraryExW.restype = wintypes.HMODULE
+        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
+        k32.FindResourceW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
+        k32.FindResourceW.restype = wintypes.HANDLE
+        k32.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+        k32.LoadResource.restype = wintypes.HGLOBAL
+        k32.LockResource.argtypes = [wintypes.HGLOBAL]
+        k32.LockResource.restype = ctypes.c_void_p
+        k32.SizeofResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
+        k32.SizeofResource.restype = wintypes.DWORD
+        u32.CreateIconFromResourceEx.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL,
+                                                  wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u32.CreateIconFromResourceEx.restype = wintypes.HICON
+        u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.SendMessageW.restype = wintypes.LPARAM
+
+        h = k32.LoadLibraryExW(exe, None, 0x00000002)  # LOAD_LIBRARY_AS_DATAFILE
+        if not h:
+            return
+
+        def _res(rid, rtype):
+            hr = k32.FindResourceW(h, ctypes.c_void_p(rid), ctypes.c_void_p(rtype))
+            if not hr:
+                return None
+            hg = k32.LoadResource(h, hr)
+            return ctypes.string_at(k32.LockResource(hg), k32.SizeofResource(h, hr))
+
+        try:
+            grp = _res(1, 14)  # RT_GROUP_ICON
+            if not grp:
+                return
+            frames = {}
+            cnt = struct.unpack_from("<H", grp, 4)[0]
+            for i in range(cnt):
+                w, hh, cc, rs, pl, bpp, sz, eid = struct.unpack_from("<BBBBHHIH", grp, 6 + 14 * i)
+                frames[w or 256] = eid
+        finally:
+            k32.FreeLibrary(h)
+
+        hwnd = int(win.frame(), 16)
+        if not hwnd:
+            return
+        for wparam, size in ((0, 24), (1, 32)):  # ICON_SMALL=0, ICON_BIG=1
+            rid = frames.get(size)
+            if rid is None:
+                continue
+            h = k32.LoadLibraryExW(exe, None, 0x00000002)
+            if not h:
+                continue
+            try:
+                dib = _res(rid, 3)  # RT_ICON
+            finally:
+                k32.FreeLibrary(h)
+            if not dib:
+                continue
+            hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, size, size, 0)
+            if hicon:
+                u32.SendMessageW(hwnd, 0x0080, wparam, hicon)  # WM_SETICON
+    except Exception:
+        pass
+
+
 def center_on_screen(win, width, height):
     """启动时把窗口精确摆在可用桌面正中（不含任务栏），不记忆位置。
 
@@ -644,6 +724,7 @@ class App:
         except tk.TclError:
             pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
         center_on_screen(self.root, 1060, 780)
+        apply_exact_window_icon(self.root)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
         self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
