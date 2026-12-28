@@ -196,29 +196,26 @@ def apply_exact_window_icon(win):
         pass
 
 
-# 标题栏左上角 16px 简化标志（母版原样 · 原生 16px 直出）：
+# 标题栏左上角 16px 简化标志（母版 Y/B · 原生 16px 直出 + 边缘对比收紧）：
 # 用户确认「MASTER Y/B」为最终方案：取 v0.64 B 定稿 256px 帧左下白 Y (34,131,88,238, 55x108)
 # 与右下蓝 B (167,131,235,238, 69x108) 原像素，统一缩放系数等比放到高 180px（Y 92、B 115，
-# 天然等高不等宽、不拉伸），各自居中于红/浅蓝半栏合成 256x256 母版；
-# 母版 LANCZOS 直接降到 16x16 32bpp DIB 提交 HICON（zlib 压缩固化），Windows 标题栏 1:1 显示、
-# 与母版降采样结果逐像素一致；不再交 48px 让 Windows 二次缩放（实测 48px 会偏移发糊）。
-# 只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
+# 天然等高不等宽、不拉伸），各自居中于红/浅蓝半栏合成 256x256 母版。
+# 母版 LANCZOS 降到 16x16 后，对 Y/B 字形边缘做对比收紧（亚像素过渡压窄），
+# 16px 下笔画实心、不发粉不发灰，仍与母版轮廓逐点一致；原生 16x16 32bpp DIB
+# （zlib 压缩固化）提交 HICON，Windows 标题栏 1:1 显示。只替换 ICON_SMALL，
+# 不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
 _TITLE_BADGE_DIB_B64 = (
-    "eNqlk09Ik3EYx9+5LUKpdBYoHpoHoWPgUYigSzc9LgkCQSg8RNdK1sFb0CEEYQjZNvFQHkJCDymlQQqlrm3p1Ln/m25qWUGsvdun3/v+9q4t9dQPvu/vD8/n"
-    "9zzv8zy/S4qiNArZhUz6V1GuWpRjBhiyWKRMJrlvOqeyF/gCGR+F2ApqXNMqxcRnIb+uat5QLR+EHXFHOi5mqVIqRLF8j2GraWhI6i9fYD+4iRqZYWfuJtm3"
-    "t/i65CS/9UbEFBV8oIY/PJQyKQaf52Atwa/AU/wuhZBHYcNrJeQ+RW7h9hE+HJaq4deT/Fx2EnBZ2J27QSkdJjLZIfYKufn+Cq/NiYRUnamaT/Ft8Y5uH5m8"
-    "SHL6GuvPRRzjZzn89Ji6Omlrt0M+L9XeLs+aG2X82dnrrLtPE5/qJPbqMtl3/eQ3p0VOI3q9NFuHg8ro7ZVnF5p/Cz5KcqqDxOsrkM0JJlxVA1+FHxuDWAy2"
-    "t8HjKfPnS+z5g0Rf1JOZdeicGlsu94BPr7/x/6kUeL0wOirMduSZrQl2VxYIj4tcvb8neZ311/RPW5uMe2AA+vrkurW1REO9KPPSSzZEvvY/PDiR7+6GQgG6"
-    "uqCzU657eoqYzZCcf0JozMyB6BsysWN5t1v6bGkRMdvkemJC1WuzPXOXNZfm/77gj/c/OAgjI+j+tHwMD4PzEZxpUMmuLvL940N++J+J3tnSc/4vf5Jsjaro"
-    "/w3IRSgmQzXvrprX/Bp11GS1yjPj/ZXS2rs9ykr+/8YfJrTvZw=="
+    "eNrTYGBgEABiBSBmBJMMDA4sDFjA///48N/Hl/Fiaurv7IRgbPqf7vT+/3xP0P/PF2fg1A8D6Pp/3T/+/+ZiBhT86lAa0fo/X5oL1vNkhyuYDzPj5YEEovS/"
+    "PpIL13NnpQic/f3mZqL031+rjOL2l/vjMfyvoYHQr6uLqh+k59ZSTrzhf/w4Qv/Zs5j6n2x3wqsfBM6f//9/3z5UP8D0vz1eQVB/UND//3Z22PV/PNeHU7+I"
+    "CKoeEBATg7C/XV8H1v8JLd0g6z99GlP/tWsQ9qtDmRD7z/bg1F9Z+f//5s0I/WvW/P/f0IBw/6cLU+mSf8jTTxkAALTI7gw="
 )
 
 
 def apply_titlebar_badge(win):
     """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
 
-    母版（定稿 256px 帧 Y/B 原字形等比缩放、居中半栏）经 LANCZOS 直接降到原生 16x16 DIB，
-    标题栏 1:1 显示，与母版降采样逐像素一致；只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；
+    母版（定稿 256px 帧 Y/B 原字形等比缩放、居中半栏）降采样到原生 16x16 并收紧边缘对比，
+    标题栏 1:1 显示；只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；
     不改窗口样式、不碰客户区坐标。
     """
     try:
@@ -234,7 +231,7 @@ def apply_titlebar_badge(win):
         u32.SendMessageW.restype = wintypes.LPARAM
 
         dib = zlib.decompress(base64.b64decode(_TITLE_BADGE_DIB_B64))
-        # 原生 16x16：标题栏 1:1 显示，避免 48px 交给 Windows 二次缩放产生偏移与模糊
+        # 原生 16x16：标题栏 1:1 显示，避免交给 Windows 二次缩放产生偏移与模糊
         hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 16, 16, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
