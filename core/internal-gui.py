@@ -214,11 +214,47 @@ def hide_titlebar_icon(win):
         u32.CreateIconFromResourceEx.restype = wintypes.HICON
         u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u32.SendMessageW.restype = wintypes.LPARAM
-        # 1x1 32bpp 全透明 BGRA DIB（BITMAPINFOHEADER + 4 字节像素）
-        dib = struct.pack("<IiiHHIIiiII", 40, 1, 2, 1, 32, 0, 4, 0, 0, 0, 0) + b"\x00\x00\x00\x00"
+        # 1x1 全透明图标：40 字节头(height=2 表示 XOR+AND 两段) + 4 字节 XOR + 4 字节 AND 掩码(全 1=透明)。
+        # 只给 XOR 不给 AND 掩码时 Windows 会把放大后的 16x16 画成纯黑方块。
+        dib = (struct.pack("<IiiHHIIiiII", 40, 1, 2, 1, 32, 0, 8, 0, 0, 0, 0)
+               + b"\x00\x00\x00\x00" + b"\xFF\xFF\xFF\xFF")
         hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 1, 1, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
+    except Exception:
+        pass
+
+
+def apply_native_dark_caption(win):
+    """用 Windows 原生 DWM 把系统标题栏染成与左侧栏一致的深色，不自绘、不改命中测试。
+
+    参考剪映/微信的一体化深色顶栏：标题栏与左侧深色栏同色 #1E293B、白字、
+    深色系统窗口按钮。保留系统标题栏的拖动、最大化/还原、贴靠布局与 Alt+Space，
+    避免自绘标题栏曾引入的系统菜单热区抢点击等问题。Win11 22000+ 生效，低版本静默降级。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        u32, dwm = ctypes.windll.user32, ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.HANDLE, wintypes.UINT]
+        hwnd = int(win.frame(), 16)
+        if not hwnd:
+            return
+
+        def _rgb(h):
+            return (int(h[5:7], 16) << 16) | (int(h[3:5], 16) << 8) | int(h[1:3], 16)
+
+        dark = _rgb("#1E293B")
+        attrs = ((20, 1), (35, dark), (36, _rgb("#F8FAFC")), (34, dark))
+        for attr, val in attrs:
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(ctypes.c_uint(val)), 4)
+        # DWM 属性设置后需强制非客户区重绘才会立刻生效
+        u32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0020 | 0x0001 | 0x0002 | 0x0010)
+        u32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0100)
     except Exception:
         pass
 
@@ -754,6 +790,7 @@ class App:
         center_on_screen(self.root, 1060, 780)
         apply_exact_window_icon(self.root)
         hide_titlebar_icon(self.root)
+        apply_native_dark_caption(self.root)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
         self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
