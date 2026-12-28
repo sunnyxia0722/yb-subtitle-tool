@@ -196,71 +196,35 @@ def apply_exact_window_icon(win):
         pass
 
 
-# 标题栏左上角 16px 简化标志（B 档 · Y/B 等高高清版）：从 v0.64 B 定稿 256px 帧
-# 干净裁出左下红底白 Y (35,131,88,238) 与右下浅蓝底青蓝 B (167,131,236,238) 原像素，
-# 统一缩放系数（由更宽的 B 决定、贴满各自 16px 半栏不越界），Y 同系数缩小并上下对齐 B，
-# LANCZOS + 细笔画补强 + 轻度锐化生成 32x32 高清 DIB，由 Windows 高质量缩到标题栏 16px；
+# 标题栏左上角 16px 简化标志（Y/B · 定稿小帧原生版）：
+# 弃用从 256px 大图裁切再缩到 32px、交给 Windows 二次缩到 16px 的旧做法
+# （B 的细笔画在两次缩放后糊掉、变形）。改为直接取定稿 ICO 32px 手绘小帧的
+# 左下白 Y (5,17,11,30) 与右下蓝 B (22,17,29,30) 原字形，等比例缩到 6x12
+# 放进严格 8+8 红/浅蓝 16x16 正方形，四周 1px 留白、Y/B 等高居中；
+# 以原生 16x16 DIB 提交 HICON，标题栏 1:1 显示、与任务栏同样清晰。
 # 仅作 ICON_SMALL，不改定稿 ICO/侧栏/任务栏/Alt+Tab。
 _TITLE_BADGE_DIB_B64 = (
-    "KAAAACAAAABAAAAAAQAgAAAAAACAEAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//"
-    "AAD//wAA//8AAP//AAD//wAA///949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD///3j0//949P//ePT//3j0//949P/"
-    "/ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//"
-    "AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "/ePT/wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA///949P//ePT//3j0//949P/"
-    "/ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/AAD//wAA//8AAP//AQH//wAA//9XV///6Oj/////////////"
-    "6Oj//1dX//8AAP//AQH//wAA//8AAP//AAD///3j0v/949P/7r+L/9+uIv/WnQD/2aMD/9mjAf/ZpAD/3q4i/+e8VP/z0pr/776L/+/FmP/svYb/"
-    "/eLQ//3j0/8AAP//AAD//wAA//8BAf//AAD//1dX///o6P/////////////o6P//V1f//wAA//8BAf//AAD//wAA//8AAP///ePS//3k1v/tvIT/"
-    "2qUD/9iiAP/ZowH/2aMA/9miAP/XnQD/1p4A/9WYAP/cpw7/78l+/+3Bjv/uv47/7L2A/wAA//8AAP//AAD//wEB//8AAP//V1f//+jo////////"
-    "/////+jo//9XV///AAD//wEB//8AAP//AAD//wAA///949L/7r2E/+27gf/ZowD/2aIA/9mjAv/ZogD/26MC/9umB//UmgD/2qQB/9ieAP/QlQD/"
-    "26cS//fbtP/vwZL/AAD//wAA//8AAP//AQH//wAA//9XV///6Oj/////////////6Oj//1dX//8AAP//AQH//wAA//8AAP//AAD///3i0f/tvof/"
-    "+dy8/9WbAP/ZowD/2qQE/9OYAP/sx3P/78KY/+a/Wf/PlQD/2aMA/9qlA//VmgD/0pgA//bXqv8AAP//AAD//wAA//8BAf//AAD//1dX///o6P//"
-    "///////////o6P//V1f//wAA//8BAf//AAD//wAA//8AAP///OLQ/+7Ajf/00p7/1JgA/9mkAf/ZpAP/1JcA//LQk//vxJX/8MOW//PSmf/XngD/"
-    "2aMA/9mkA//YngD/2aUK/wAA//8AAP//AAD//wEB//8AAP//V1f//+jo/////////////+jo//9XV///AAD//wEB//8AAP//AAD//wAA///84s//"
-    "7sGR/+/Lfv/TmAD/2qQE/9mjAP/UmQD/+Nu3/+/EnP/xwpP/99u4/9ikBv/ZoQD/2aMB/9qkAv/VngD/AAD//wAA//8AAP//AQH//wAA//9XV///"
-    "4uL/////////////4uL//1dX//8AAP//AQH//wAA//8AAP//AAD///ziz//uwpL/7sZ0/9OXAP/apAT/2aMA/9WeAP/tyn3/8M2N/+KzNv/SmAD/"
-    "2aEA/9qkA//ZowD/0JUA/+S2Ov8AAP//AAD//wAA//8BAf//AAD//15e///9/f/////////////+/v//X1///wAA//8BAf//AAD//wAA//8AAP//"
-    "/OLP/+/Ck//pwWX/05gA/9qkA//ZpAL/2qQB/9WeAP/UmAD/154A/9qkAP/ZowD/1JsA/9GYAP/rxm//7sGQ/wAA//8AAP//AAD//wMD//8AAP//"
-    "gYH////////+/v///v7///////+Dg///AAD//wMD//8AAP//AAD//wAA///94tH/78CR/+O0N//UnQD/2aQD/9edAP/TmgD/1JsA/9ScAP/UmAD/"
-    "1JkA/9igAP/ktUP/99mz/+/Dl//tv4b/AAD//wAA//8AAP//BAT//19f//+srP////////v7///7+////////62t//9fX///BAT//wAA//8AAP//"
-    "AAD///3j1f/tvYj/3KgL/9ieAP/YnwD/36wj/+fBW//pwFr/6sNl/+7Hdf/11qf/7b2D/+/Ckv/uv4r/67t8//3j0v8AAP//AAD//wAA//8CAv//"
-    "WFj//7W1/////////Pz///z8////////t7f//1dX//8CAv//AAD//wAA//8AAP//7r+I/+28hP/ZowD/2KEA/9SaAP/53L3/78Wc/+/Bkv/vwpL/"
-    "7sKR/+7AjP/uvYT//eLR//3i0f/949P//ePT/wAA//8AAP//AQH//wAA//9bW///+Pj////////////////////////8/P//XFz//wAA//8BAf//"
-    "AAD//wAA///vwIz/+d7A/9ecAP/YoAD/154A//rewv/svYH//OLP//zi0P/84tD//eLQ//3j0v/949P//ePT//3j0//949P/AAD//wAA//8DA///"
-    "AAD//3t7/////////////9TU///Gxv////////////9+fv//AAD//wMD//8AAP//AAD//+/Ckv/11aP/05gA/9mhAP/cpwv/7r2I/+y9gf/949L/"
-    "/ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAP//AAD//wQE//9gYP//paX/////////////j4///7S0/////////////6mp//9gYP//"
-    "BAT//wAA//8AAP//78SW/+/Lgf/UmAD/2KAA/9+uG//uv4z//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT/wAA//8AAP//"
-    "AwP//1lZ//+oqP////////////+dnf//h4f/////////////sbH//1hY//8DA///AAD//wAA///vxJf/7MVt/9SaAP/XngD/4rM3/+/Akf/94tH/"
-    "/ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/AAD//wAA//8AAP//WFj///Ly/////////////3x8//9ra//////////////4+P//"
-    "Wlr//wAA//8AAP//AAD///DFl//lvE3/1J0A/9SdAP/mvEz/78GT//zi0P/949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAP//"
-    "AAD//wAA//90dP//////////////////ZWX//1dX//////////////////95ef//AAD//wAA//8AAP//8MKR/9+uGv/YoAD/1JoA/+rCZ//vwpL/"
-    "/OLQ//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT/wAA//8AAP//Wlr//5ub//////////////39//9UVP//TU3//+rq////////"
-    "/////6Cg//9ZWf//AAD//wAA///uvob/2qcL/9mhAP/UmgD/6sNn/+/Ckv/84tD//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "AAD//wAA//9SUv//lpb/////////////zs7//09P//9QUP//trb/////////////oqL//1FR//8AAP//AAD///rcvv/XnQD/2aMA/9SaAP/qw2f/"
-    "78KS//zi0P/949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAP//AAD//05O///g4P////////////+Skv//U1P//1dX//+6uv//"
-    "///////////o6P//UFD//wAA//8AAP//9NKc/9WaAP/apAP/1JgA/+rEZ//vwpL//OLQ//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "/ePT/wAA//8AAP//ZGT//////////////////6Cg//9fX///AAD//5mZ//////////////////9qav//AAD//wAA///uyHz/1JoA/9qmBv/UlwD/"
-    "7MRr/+/Ckv/84tD//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/AAD//wAA//+Ojv////////z8////////hIT//wAA//8AAP//"
-    "eXn////////9/f///////5aW//8AAP//AAD//+vDbf/UnAD/2qYG/9OXAP/sxW7/78KS//zi0P/949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "/ePT//3j0/8AAP//AAD//42N//////////////////9oaP//AAD//wAA//9gYP//////////////////nZ3//wAA//8AAP//2qcN/9ifAP/apgj/"
-    "05cA/+zFbv/vwpL//OLQ//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT/wAA//8AAP//4OD/////////////4OD//1dX//8AAP//"
-    "AQH//1dX///T0//////////////s7P//AAD//wAA///nvE//150A/9WZAP/SkgD/7cVs/+/Ckv/84tD//ePT//3j0//949P//ePT//3j0//949P/"
-    "/ePT//3j0//949P/AAD//wAA///+/v//+fn///////+np///WVn//wMD//8EBP//Wlr//5SU////////9/f///////8AAP//AAD///HClP/53b//"
-    "7sqC/9ilEv/sxXL/78KR//zi0P/949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//"
-    "AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "/ePT//3j0//949P//ePT/wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA///949P/"
-    "/ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/AAD//wAA//8AAP//AAD//wAA//8AAP//"
-    "AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD///3j0//949P//ePT//3j0//949P//ePT//3j0//949P//ePT//3j0//949P/"
-    "/ePT//3j0//949P//ePT//3j0/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    "KAAAABAAAAAgAAAAAQAgAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j"
+    "0//949P//ePT//3j0/8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD///3j0//949P//ePT//3j0//949P//ePT//3j0//949P/AAD//wAA//9QUP//"
+    "3Nz//6Cg//8AAP//AgL//wAA///949P/7Md2/92oGv/friP/6L5e//bXrf/+5dr//ePT/wAA//8AAP//YWH////////AwP//AAD//wIC//8AAP///ePT/+S2"
+    "Rf/VmwD/3qwX/9qlGv/XnwH/575W//3j0/8AAP//AAD//1tb///9/f//trb//wAA//8CAv//AAD///3j0//jszv/1pwC//TUnf/84sz/3KgT/9OYAP/949P/"
+    "AAD//wAA//9dXf///////7u7//8AAP//AgL//wAA///949P/36wj/9aeAP/kuEv/5btY/9ihAP/ZoxX//ePT/wAA//8AAP//ior///39///j4///DAz//wEB"
+    "//8AAP///ePT/9qmCv/apQ//3Kge/9unIf/kuE7/9NSh//3j0/8AAP//AgL//9LS/////////////0FB//8AAP//AAD///3j0//XnwD/6L9f//vj0v/84Mj/"
+    "/+jg///n4v/949P/AAD//yEh///5+f//29v///7+//+Li///AQH//wAA///949P/1Z0C//DMif//7PH//eLT//3j0v/84c3//ePT/wAA//9eXv///////39/"
+    "///u7v//1NT//wAA//8AAP///ePT/9WdB//z0JX//ufd//vgyf/949P//ePU//3j0/8AAP//o6P///////8yMv//xsb///z8//8hIf//AAD///3j0//Xnwv/"
+    "9tam///n4f/84c7//ePU//3j0//949P/AAD//+Xl///39///BAT//5eX////////X1///wAA///949P/158L//XWpv//5+H//OHO//3j1P/949P//ePT/wAA"
+    "///8/P//ycn//wAA//9oaP//+/v//6Sk//8AAP///ePT/9iiDv/11aX//+fh//zhzv/949T//ePT//3j0/8AAP///////5ub//8AAP//Pz/////////39///"
+    "AAD///3j0//Wngr/9dOg///n4v/84c3//ePU//3j0//949P/AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA///949P//ePT//3j0//949P//ePT//3j"
+    "0//949P//ePT/wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP///ePT//3j0//949P//ePT//3j0//949P//ePT//3j0/8AAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 )
 
 
 def apply_titlebar_badge(win):
     """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
 
-    从 v0.64 B 定稿大图标原像素裁出左下 Y 与右下 B 拼合，不重画字形；
-    Windows 原生标题栏固定为小图标预留约 28px，用它填补标准图标位。
+    取自定稿 ICO 32px 手绘小帧的 Y/B 原字形（非 256px 大图缩放），
+    原生 16x16 DIB 1:1 提交给 Windows 标题栏，与任务栏小图标同样清晰；
     只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；不改窗口样式、不碰客户区坐标。
     """
     try:
@@ -275,8 +239,8 @@ def apply_titlebar_badge(win):
         u32.SendMessageW.restype = wintypes.LPARAM
 
         dib = base64.b64decode(_TITLE_BADGE_DIB_B64)
-        # 32x32 高清源：Windows 标题栏以高质量缩放显示到 16px，比直接给 16px 更少锯齿/断笔
-        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 32, 32, 0)
+        # 原生 16x16：标题栏 1:1 显示，不再经 Windows 二次缩放导致 B 糊/变形
+        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 16, 16, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
     except Exception:
