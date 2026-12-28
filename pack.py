@@ -115,6 +115,16 @@ def main():
                           if TOP_DIR + "/资源/" + n not in names]
         if missing_assets:
             raise SystemExit("关于窗口素材缺失：" + str(missing_assets))
+    # 图标防错门禁：从最终 ZIP 内的 YBScribe.exe 提取内嵌图标，与定稿逐帧逐像素比对
+    core_dir = os.path.join(HERE, "core")
+    if core_dir not in sys.path:
+        sys.path.insert(0, core_dir)
+    import verify_icon
+    icon_ok, icon_lines = verify_icon.verify_zip(OUT_ZIP)
+    print("图标门禁：%s（%d 帧）" % ("逐帧全匹配" if icon_ok else "未通过", len(verify_icon.SIZES)))
+    if not icon_ok:
+        print("\n".join(icon_lines))
+        raise SystemExit("图标防错门禁未通过：ZIP 内 exe 内嵌图标与定稿不一致，禁止交付。")
 
 
 if __name__ == "__main__":
