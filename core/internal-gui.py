@@ -195,6 +195,34 @@ def apply_exact_window_icon(win):
         pass
 
 
+def hide_titlebar_icon(win):
+    """标题栏不显示左上角 16px 小图标；任务栏和 Alt+Tab 仍用定稿图标。
+
+    定稿图标含红/浅蓝/白/蓝四色与四个图形，压到 16px 标题栏会糊成一团。
+    WM_SETICON(ICON_SMALL, 1x1 全透明 HICON) 让系统标题栏该位置显示为空白，
+    而任务栏按钮与 Alt+Tab 走 ICON_BIG（apply_exact_window_icon 已设为定稿 32px 帧），
+    两者互不影响。不改窗口样式、不自绘标题栏，避免系统菜单热区与最大化还原回归。
+    """
+    try:
+        import ctypes
+        import struct
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        u32.CreateIconFromResourceEx.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL,
+                                                  wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u32.CreateIconFromResourceEx.restype = wintypes.HICON
+        u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u32.SendMessageW.restype = wintypes.LPARAM
+        # 1x1 32bpp 全透明 BGRA DIB（BITMAPINFOHEADER + 4 字节像素）
+        dib = struct.pack("<IiiHHIIiiII", 40, 1, 2, 1, 32, 0, 4, 0, 0, 0, 0) + b"\x00\x00\x00\x00"
+        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 1, 1, 0)
+        if hicon:
+            u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
+    except Exception:
+        pass
+
+
 def center_on_screen(win, width, height):
     """启动时把窗口精确摆在可用桌面正中（不含任务栏），不记忆位置。
 
@@ -725,6 +753,7 @@ class App:
             pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
         center_on_screen(self.root, 1060, 780)
         apply_exact_window_icon(self.root)
+        hide_titlebar_icon(self.root)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
         self.running = False          # 当前有任意任务正在跑（最多 MAX_PARALLEL 条）
