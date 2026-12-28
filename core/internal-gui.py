@@ -196,25 +196,31 @@ def apply_exact_window_icon(win):
         pass
 
 
-# 标题栏左上角 16px 简化标志（大图标原字形忠实版）：
-# 用户明确要求字体必须与定稿大图标一致，不用任何手工简化字形。直接取 v0.64 B 定稿
-# 256px 帧左下白 Y (34,131,88,238, 55x108) 与右下蓝 b (167,131,235,238, 69x108) 原像素，
-# 统一缩放系数等比放到高 180px（Y 92、B 115，天然等高不等宽），居中于红/浅蓝半栏合成
-# 256x256 母版；母版 LANCZOS 降到 16x16 后仅对 Y/b 字形边缘做对比收紧（亚像素过渡压窄），
-# 笔画不发粉发灰，字形与大图标逐点同源。原生 16x16 32bpp DIB（zlib 压缩固化）提交 HICON，
-# Windows 标题栏 1:1 显示。只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
+# 标题栏左上角 16px 完整定稿小图标（「最左边」版本）：
+# 用户拍板要完整构图（播放三角 + B站 TV + 白 Y + 蓝 b + 中缝箭头），与任务栏小图标
+# 同源同观感。直接取 v0.64 B 定稿 ICO 自带的 16x16 帧（图标设计流程亲手调过的
+# 16px 完整缩印，256px 帧逐元素同源），原像素打包为 32bpp BGRA DIB（40 字节
+# BITMAPINFOHEADER + 自底向底像素 + 全 0 AND mask），zlib 压缩 base64 固化，
+# CreateIconFromResourceEx 原生提交 HICON，标题栏 1:1 显示、零缩放零重绘。
+# 只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
 _TITLE_BADGE_DIB_B64 = (
-    "eNrTYGBgEABiBSBmBJMMDA4sDFjA///48N/Hl/Fiaurv7IRgbPqf7vT+/3xP0P/PF2fg1A8D6Pp/3T/+/+ZiBhT86lAa0fo/X5oL1vNkhyuYDzPj5YEEovS/"
-    "PpIL13NnpQic/f3mZqL031+rjOL2l/vjMfyvoYHQr6uLqh+k59ZSTrzhf/w4Qv/Zs5j6n2x3wqsfBM6f//9/3z5UP8D0vz1eQVB/UND//3Z22PV/PNeHU7+I"
-    "CKoeEBATg7C/XV8H1v8JLd0g6z99GlP/tWsQ9qtDmRD7z/bg1F9Z+f//5s0I/WvW/P/f0IBw/6cLU+mSf8jTTxkAALTI7gw="
+    "eNqtkz1IAmEYxy9ocGhwEJImhwahxcCgQUgagiDIsaFBqCloLsKhQWhxbAgOgoigMjAqsi+QMLCw"
+    "oe+QUkwtKUutLKsj/t3zXmd36rXUA//jvYfn93zde2aO4/SiTKJq2JPj7LVcFQMvCo2NgNMpid5J"
+    "NhuQ3x/DZ/IYQnwPhSMeH7Ege//WphxLnGyyz+sFrhabWOxtoBeRaY4pLvreIkvMr8UbjYAggMW/"
+    "ns0iudKKm40uxLwNzJdYav6Vd7ulM8USl1huQXZ3hOWRfUp+ePiHp9qkUAiIztfj/XILcZ+51D+x"
+    "tA+Z1+uBTAbw+YBiEeB5KWcgANYvxUXnDKWzUhTn8Uh1e3oAv1+a22JR81S3Gk/fjeKpbl0d0N8v"
+    "5SJWyd9t95VmLq+vJSWvpf/gqW/atxb/er6AfNit0svpTIk3mYBcDnC5AJ2ukr/2t+P5cIKJ7vDT"
+    "wThu1jshiHdZ5mVLpwGrVc2nN7vxKP4HpJeTKdzvDCITHMD7xbqKD4cBu72yfmq1raL/67UOub5g"
+    "MAAOh/b8dG8fQkMoHE8y0Tkr6nv+Ucrx2/6pz/K9M1/qhOf+aF8jAfIM"
 )
 
 
 def apply_titlebar_badge(win):
-    """标题栏左上角放 16px 简化 YB 标志，任务栏与 Alt+Tab 仍用定稿图标。
+    """标题栏左上角放 16px 完整定稿小图标，任务栏与 Alt+Tab 仍用定稿图标。
 
-    大图标原字形等比缩放（不改字体）+ 边缘对比收紧，标题栏 1:1 显示；
-    只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；不改窗口样式、不碰客户区坐标。
+    取定稿 ICO 自带 16px 帧原像素（完整构图：三角/TV/Y/b/箭头），原生 16x16
+    DIB 提交 HICON，标题栏 1:1 显示；只替换 ICON_SMALL，ICON_BIG 仍是定稿
+    32px 帧；不改窗口样式、不碰客户区坐标。
     """
     try:
         import ctypes
