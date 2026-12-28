@@ -980,49 +980,55 @@ class App:
 
     # ---------- 主框架 ----------
     def _build_shell(self):
-        # 侧栏宽度 = 142：砍掉原 200px 左侧那条 58px 空黑边，内容紧贴新左缘
-        SIDE_W = 142
-        SIDE_LEFT = 8
+        # 侧栏宽度 = 136：图标 128px + 左右各 4px 黑边，左右完全对称
+        # 所有 Label 显式 padx=0/pady=0/bd=0，消除 Tk 默认内边距导致的文字与图标错位
+        SIDE_W = 136
+        SIDE_LEFT = 4
         side = tk.Frame(self.root, bg=C["sidebar"], width=SIDE_W)
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
 
         head = tk.Frame(side, bg=C["sidebar"])
-        head.pack(fill="x", pady=(4, 14))
+        head.pack(fill="x", pady=(0, 12))
         self.side_icon = sidebar_icon_photo(128)
         if self.side_icon is not None:
-            tk.Label(head, image=self.side_icon, bg=C["sidebar"]).pack(anchor="w", padx=(SIDE_LEFT, 0))
+            tk.Label(head, image=self.side_icon, bg=C["sidebar"],
+                     bd=0, padx=0, pady=0).pack(anchor="w", padx=(SIDE_LEFT, 0))
         tk.Label(head, text="YB Scribe", font=(FONT, 16, "bold"),
-                 bg=C["sidebar"], fg="#FFFFFF").pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(8, 0))
+                 bg=C["sidebar"], fg="#FFFFFF", bd=0, padx=0, pady=0
+                 ).pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(8, 0))
         tk.Label(head, text="YouTube / B站 文字稿", font=(FONT, 9),
-                 bg=C["sidebar"], fg="#94A3B8").pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(4, 0))
+                 bg=C["sidebar"], fg="#94A3B8", bd=0, padx=0, pady=0
+                 ).pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(4, 0))
 
         self.nav = {}
         for key, icon in (("抓字幕", "●  一键抓字幕"), ("Cookie", "●  Cookie 设置"),
                           ("字幕目录", "●  字幕目录"), ("歌词对齐", "●  歌词时间轴对齐"),
                           ("设置", "●  设置")):
             f = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=42)
-            f.pack(fill="x", padx=6, pady=2)
+            f.pack(fill="x", padx=SIDE_LEFT, pady=2)
             f.pack_propagate(False)
-            lb = tk.Label(f, text=icon, font=(FONT, 10), bg=C["sidebar"], fg=C["side_text"], anchor="w")
-            lb.pack(fill="both", padx=(SIDE_LEFT - 6, 4))
+            lb = tk.Label(f, text=icon, font=(FONT, 10), bg=C["sidebar"],
+                          fg=C["side_text"], anchor="w", bd=0, padx=0, pady=0)
+            lb.pack(fill="both", padx=(0, SIDE_LEFT))
             for w in (f, lb):
                 w.bind("<Button-1>", lambda e, k=key: self.show_page(k))
             self.nav[key] = (f, lb)
 
         about = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=30)
-        about.pack(side="bottom", fill="x", padx=6)
+        about.pack(side="bottom", fill="x", padx=SIDE_LEFT)
         about.pack_propagate(False)
         about_lb = tk.Label(about, text="○  关于", font=(FONT, 9),
-                            bg=C["sidebar"], fg="#94A3B8", anchor="center")
-        about_lb.pack(fill="both", padx=8)
+                            bg=C["sidebar"], fg="#94A3B8", anchor="center", bd=0, padx=0, pady=0)
+        about_lb.pack(fill="both", padx=SIDE_LEFT)
         for w in (about, about_lb):
             w.bind("<Button-1>", lambda e: self.show_about())
             w.bind("<Enter>", lambda e, b=about_lb: b.configure(fg="#FFFFFF"))
             w.bind("<Leave>", lambda e, b=about_lb: b.configure(fg="#94A3B8"))
 
         tk.Label(side, text="绿色解压版 · 数据全在包内", font=(FONT, 8),
-                 bg=C["sidebar"], fg="#64748B").pack(side="bottom", pady=14, anchor="w", padx=(SIDE_LEFT, 0))
+                 bg=C["sidebar"], fg="#64748B", bd=0, padx=0, pady=0
+                 ).pack(side="bottom", pady=14, anchor="w", padx=(SIDE_LEFT, 0))
 
         self.content = tk.Frame(self.root, bg=C["bg"])
         self.content.pack(side="right", fill="both", expand=True)
