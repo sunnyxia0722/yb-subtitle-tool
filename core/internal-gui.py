@@ -195,13 +195,14 @@ def apply_exact_window_icon(win):
         pass
 
 
-def hide_titlebar_icon(win):
-    """标题栏不显示左上角 16px 小图标；任务栏和 Alt+Tab 仍用定稿图标。
+def apply_titlebar_badge(win):
+    """标题栏左上角放一枚手绘 16px 单色「Y」标志，任务栏与 Alt+Tab 仍用定稿图标。
 
-    定稿图标含红/浅蓝/白/蓝四色与四个图形，压到 16px 标题栏会糊成一团。
-    WM_SETICON(ICON_SMALL, 1x1 全透明 HICON) 让系统标题栏该位置显示为空白，
-    而任务栏按钮与 Alt+Tab 走 ICON_BIG（apply_exact_window_icon 已设为定稿 32px 帧），
-    两者互不影响。不改窗口样式、不自绘标题栏，避免系统菜单热区与最大化还原回归。
+    定稿 128px 图标含红/浅蓝/白/蓝四色与四个图形，压到 16px 标题栏会糊成一团；
+    但 Windows 原生标题栏固定为小图标预留约 28px，隐藏图标也收不回这段留白。
+    按 Fluent/Windows App SDK 惯例单独配一枚极简单色 16px 标志填补标准图标位：
+    纯像素手绘（不依赖字体/PIL），蓝底圆角 + 白色 Y，含完整 AND 掩码防黑角。
+    只替换 ICON_SMALL，ICON_BIG 仍是定稿 32px 帧；不改窗口样式、不碰客户区坐标。
     """
     try:
         import ctypes
@@ -214,11 +215,37 @@ def hide_titlebar_icon(win):
         u32.CreateIconFromResourceEx.restype = wintypes.HICON
         u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u32.SendMessageW.restype = wintypes.LPARAM
-        # 1x1 全透明图标：40 字节头(height=2 表示 XOR+AND 两段) + 4 字节 XOR + 4 字节 AND 掩码(全 1=透明)。
-        # 只给 XOR 不给 AND 掩码时 Windows 会把放大后的 16x16 画成纯黑方块。
-        dib = (struct.pack("<IiiHHIIiiII", 40, 1, 2, 1, 32, 0, 8, 0, 0, 0, 0)
-               + b"\x00\x00\x00\x00" + b"\xFF\xFF\xFF\xFF")
-        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 1, 1, 0)
+
+        n = 16
+        blue = bytes((0xEB, 0x63, 0x25, 0xFF))    # BGRA -> #2563EB，与侧栏高亮蓝呼应
+        white = bytes((0xFF, 0xFF, 0xFF, 0xFF))
+        clear = bytes((0, 0, 0, 0))
+        inset = {0: 3, 1: 2, 2: 1, 13: 1, 14: 2, 15: 3}
+        y_arms = {
+            3: (4, 5, 10, 11), 4: (5, 6, 9, 10), 5: (6, 7, 8, 9),
+            6: (7, 8), 7: (7, 8), 8: (7, 8), 9: (7, 8),
+            10: (7, 8), 11: (7, 8), 12: (7, 8),
+        }
+        xor_rows, and_rows = [], []
+        for y in range(n):
+            left = inset.get(y, 0)
+            right = n - inset.get(y, 0)
+            arms = y_arms.get(y, ())
+            row = bytearray()
+            mask = bytearray(4)  # 16px -> 2 字节，按 4 字节对齐
+            for x in range(n):
+                inside = left <= x < right
+                row += white if x in arms else (blue if inside else clear)
+                if not inside:
+                    mask[x // 8] |= 0x80 >> (x % 8)  # AND mask=1 表示透明
+            xor_rows.append(bytes(row))
+            and_rows.append(bytes(mask))
+        # DIB 像素自底向上
+        xor = b"".join(reversed(xor_rows))
+        and_mask = b"".join(reversed(and_rows))
+        dib = (struct.pack("<IiiHHIIiiII", 40, n, n * 2, 1, 32, 0,
+                           len(xor) + len(and_mask), 0, 0, 0, 0) + xor + and_mask)
+        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, n, n, 0)
         if hicon:
             u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
     except Exception:
@@ -873,7 +900,7 @@ class LogTee:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("YB Scribe · YouTube / B站 字幕与文案提取")
+        self.root.title("YB Scribe")
         try:
             if os.path.isfile(FINAL_ICON):
                 self.root.iconbitmap(FINAL_ICON)
@@ -881,7 +908,7 @@ class App:
             pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
         center_on_screen(self.root, 1060, 780)
         apply_exact_window_icon(self.root)
-        hide_titlebar_icon(self.root)
+        apply_titlebar_badge(self.root)
         apply_native_dark_caption(self.root)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
