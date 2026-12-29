@@ -27,9 +27,12 @@ CONFIG_FILE = os.path.join(BASE, "运行环境", "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
 _YTDLP_VER_CACHE = {"text": "", "ts": 0.0}   # yt-dlp 版本号缓存，避免切设置页同步起子进程卡界面
-# 图标 v0.65 最终定稿：全场景唯一图标，只读引用交付包内 .ico，不复制、不改色、不重画
+# 图标 v0.65 最终定稿（23:06 高清使用位置表）：全场景唯一图标，只读引用交付包，不复制、不改色、不重画
+# 系统图标位（exe/标题栏/任务栏/开始菜单/资源管理器）只用 .ico；软件内 >=64px 大图位只用 1024 PNG
 FINAL_ICON = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
               r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
+FINAL_ICON_1024 = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
+                   r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe-1024.png")
 
 # 加载总控模块（文件名带连字符，须用 importlib）
 import importlib.util
@@ -264,11 +267,22 @@ def _dib_to_png(dib):
 
 
 def sidebar_icon_photo(size=128):
-    """侧栏大图标：只读取同目录 YBScribe.exe 内嵌 v0.65 定稿 128px 帧，原像素显示。
+    """侧栏 >=64px 大图标：按《高清使用位置表》只读 YBScribe-1024.png 超清原图。
 
-    全场景唯一图标，不重画、不改色、不缩放；直接读 exe 资源而不是外部 .ico，
-    脱离图标交付包仍是定稿原图。无 exe 或读取失败时返回 None 静默降级。
+    1024x1024 RGBA 由 Tk 8.6 原生 PNG 解码后整比 subsample 降采样到 128px
+    （源图 8 倍超采样且边缘平滑，不依赖 PIL、不复制图标文件、不做最近邻放大）。
+    脱离图标交付包时兜底读同目录 YBScribe.exe 内嵌定稿 128px 帧原像素，不拉大小帧。
     """
+    try:
+        if os.path.isfile(FINAL_ICON_1024):
+            src = tk.PhotoImage(file=FINAL_ICON_1024)
+            step = 1024 // size
+            if step >= 1 and 1024 % size == 0:
+                photo = src.subsample(step, step)
+                photo._hd_source = src  # 保持源图引用，防止 Tk 提前回收
+                return photo
+    except tk.TclError:
+        pass
     try:
         import ctypes
         import struct
