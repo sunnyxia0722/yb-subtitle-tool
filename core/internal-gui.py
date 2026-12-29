@@ -122,9 +122,10 @@ def run_anim(win, slot, dur, apply, on_done=None):
 def apply_exact_window_icon(win):
     """窗口图标直接取 YBScribe.exe 内嵌 v0.65 定稿 .ico 的 16px / 24px 帧。
 
-    全场景唯一图标，不另做简化版或第二套图标：16px 帧（定稿自带整数像素校准）
-    给标题栏 ICON_SMALL 1:1 显示，24px 帧给 ICON_BIG（Windows 11 100% 缩放任务栏
-    命中尺寸）1:1 显示。直接从同目录 exe 的 RT_ICON 读原像素，脱离图标交付包也生效。
+    全场景唯一图标，不另做简化版或第二套图标：16px 帧由 1024 PNG 等比 LANCZOS
+    降采样（保持大图标 Y/b 原字形）给标题栏 ICON_SMALL 1:1 显示，24px 帧同理给
+    ICON_BIG（Windows 11 100% 缩放任务栏命中尺寸）1:1 显示。直接从同目录 exe 的
+    RT_ICON 读原像素，脱离图标交付包也生效。
     """
     try:
         import ctypes

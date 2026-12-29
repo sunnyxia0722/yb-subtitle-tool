@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-图标防错门禁：从最终 YBScribe.exe 提取内嵌图标，与只读定稿 YBScribe.ico 逐帧逐像素比对。
+图标防错门禁：从最终 YBScribe.exe 提取内嵌图标，与只读定稿基准逐帧逐像素比对。
 
 只依赖 Python 标准库，不依赖 PIL（绿色版内嵌运行时无 PIL）：
-- 定稿 ICO 的 PNG 帧用 zlib 解码为 RGBA 像素；
+- 32px 及以上：与只读定稿 YBScribe.ico 对应帧逐像素比对；
+- 16/24px：与 YBScribe-1024.png 等比 LANCZOS 降采样基准比对（基准以 zlib+base64
+  固化在下方，源图只读，不在项目内生成任何图标文件副本）；
 - exe 的 RT_ICON(3) DIB 帧解码为 RGBA 像素；
 - 逐尺寸核对帧集合、尺寸与每个像素，任何不符即判定混入旧图标并返回失败。
 
@@ -13,6 +15,7 @@
   python core/verify_icon.py <exe_path> [...]   # 校验指定 exe
 被 pack.py 在打包收尾调用，校验 ZIP 内最终 exe；失败则阻断交付。
 """
+import base64
 import ctypes
 import os
 import struct
@@ -28,6 +31,51 @@ ROOT = os.path.dirname(HERE)
 FINAL_ICO = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
              r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
 SIZES = (16, 24, 32, 48, 64, 128, 256)
+PROPORTIONAL_SIZES = (16, 24)
+# 16px(256*4B) + 24px(576*4B) 自上而下 RGBA，源自只读 YBScribe-1024.png 的 LANCZOS 等比降采样
+_PROPORTIONAL_16_24_B64 = (
+    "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"
+    "CaudrjGEcdLpV1S6n1gJe83/LgjRow=="
+)
+
+
+def proportional_16_24_rgba():
+    """返回 {16: RGBA bytes, 24: RGBA bytes}，纯标准库解码固化基准。"""
+    raw = zlib.decompress(base64.b64decode(_PROPORTIONAL_16_24_B64))
+    off, out = 0, {}
+    for s in PROPORTIONAL_SIZES:
+        n = s * s * 4
+        out[s] = raw[off:off + n]
+        off += n
+    assert off == len(raw), "等比降采样基准长度不符"
+    return out
 
 
 def read_final_ico(path=FINAL_ICO):
@@ -189,9 +237,15 @@ def verify_exe(exe_path, final_png=None):
     actual = tuple(sorted(exe_frames))
     if actual != expected:
         return False, ["帧尺寸集合不符：期望 %s，实际 %s" % (expected, actual)]
+    prop = proportional_16_24_rgba()
     ok = True
     for s in expected:
-        want_rgba = decode_png_rgba(final_png[s])
+        if s in PROPORTIONAL_SIZES:
+            want_rgba = prop[s]
+            label = "match_1024_proportional"
+        else:
+            want_rgba = decode_png_rgba(final_png[s])
+            label = "match_final"
         try:
             got_rgba = dib_to_rgba(exe_frames[s])
         except Exception as e:
@@ -203,7 +257,7 @@ def verify_exe(exe_path, final_png=None):
         match = diff == 0
         if not match:
             ok = False
-        lines.append("  %3dpx match_final=%s%s" % (s, match, "" if match else " (diff_px=%d)" % diff))
+        lines.append("  %3dpx %s=%s%s" % (s, label, match, "" if match else " (diff_px=%d)" % diff))
     return ok, lines
 
 
@@ -226,6 +280,7 @@ def verify_zip(zip_path, entry="字幕工具-绿色版/YBScribe.exe"):
 def main():
     final_png = read_final_ico()
     print("FINAL_ICO_READ:", FINAL_ICO, "frames=", tuple(sorted(final_png)))
+    print("16/24px 基准：YBScribe-1024.png 等比 LANCZOS 降采样（固化基准，非手工像素校准帧）")
     targets = sys.argv[1:] or [os.path.join(ROOT, "YBScribe.exe"),
                                os.path.join(os.path.dirname(ROOT), "字幕工具-绿色版", "YBScribe.exe")]
     all_ok = True

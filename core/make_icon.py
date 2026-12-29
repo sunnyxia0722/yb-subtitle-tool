@@ -3,10 +3,13 @@
 """
 把「图标 v0.65 最终定稿」的 YBScribe.ico 注入 YBScribe.exe（Win32 RT_ICON / RT_GROUP_ICON）。
 
-只读引用交付包内的定稿图标，不重画、不改色、不生成任何图标副本。
-定稿 ICO 的 7 帧为 PNG 压缩帧；这里仅把每帧原像素无损转码为 32-bit BGRA DIB
-（ICO 的传统资源格式，兼容 Windows 各版本资源管理器大/小图标），16px 使用定稿自带的
-独立简化帧，不做缩放。
+只读引用交付包内的定稿图标，不生成任何图标文件副本。
+定稿 ICO 的 7 帧为 PNG 压缩帧；这里把每帧原像素无损转码为 32-bit BGRA DIB
+（ICO 的传统资源格式，兼容 Windows 各版本资源管理器大/小图标）。
+
+16px / 24px 按用户 2026-12-30 明确要求，改用交付包 YBScribe-1024.png 超清原图
+LANCZOS 等比降采样（保持大图标 Y/b 原字形，不重画、不改色）；32px 及以上仍逐像素
+沿用定稿 ICO 原帧。图标交付目录全程只读。
 
 用法：python core/make_icon.py [exe_path]
 不传 exe_path 时同时更新源码仓与绿色版目录下的 YBScribe.exe。
@@ -23,6 +26,9 @@ ROOT = os.path.dirname(HERE)
 # 定稿图标目录只读；同机交付包绝对路径（含空格）
 FINAL_ICO = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
              r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
+FINAL_1024 = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
+              r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe-1024.png")
+PROPORTIONAL_SIZES = (16, 24)   # 由 1024 PNG 等比 LANCZOS 降采样，保持大图标字形
 SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
@@ -67,9 +73,26 @@ def png_to_dib(png_bytes):
     return hdr + xor + and_mask
 
 
+def _image_to_png(im):
+    import io
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def load_final_images(path=FINAL_ICO):
-    """返回 {size: DIB bytes}，供注入 exe 资源使用。"""
-    return {s: png_to_dib(blob) for s, blob in read_final_ico(path).items()}
+    """返回 {size: DIB bytes}，供注入 exe 资源使用。
+
+    16/24px：YBScribe-1024.png 等比 LANCZOS 降采样（与大图标同字形）；
+    32px 及以上：定稿 ICO 原帧逐像素。
+    """
+    frames = read_final_ico(path)
+    if not os.path.isfile(FINAL_1024):
+        raise FileNotFoundError("超清原图不存在：" + FINAL_1024)
+    hd = Image.open(FINAL_1024).convert("RGBA")
+    for s in PROPORTIONAL_SIZES:
+        frames[s] = _image_to_png(hd.resize((s, s), Image.Resampling.LANCZOS))
+    return {s: png_to_dib(blob) for s, blob in frames.items()}
 
 
 def inject(exe_path, images):
