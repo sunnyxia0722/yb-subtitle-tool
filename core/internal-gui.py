@@ -27,7 +27,7 @@ CONFIG_FILE = os.path.join(BASE, "运行环境", "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
 _YTDLP_VER_CACHE = {"text": "", "ts": 0.0}   # yt-dlp 版本号缓存，避免切设置页同步起子进程卡界面
-# 图标 v0.65 最终定稿（23:06 高清使用位置表）：全场景唯一图标，只读引用交付包，不复制、不改色、不重画
+# 图标 v0.65 最终定稿（2026-12-30 01:18 印记，16/24px 等比降采样同源）：全场景唯一图标，只读引用交付包
 # 系统图标位（exe/标题栏/任务栏/开始菜单/资源管理器）只用 .ico；软件内 >=64px 大图位只用 1024 PNG
 FINAL_ICON = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
               r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
@@ -122,10 +122,10 @@ def run_anim(win, slot, dur, apply, on_done=None):
 def apply_exact_window_icon(win):
     """窗口图标直接取 YBScribe.exe 内嵌 v0.65 定稿 .ico 的 16px / 24px 帧。
 
-    全场景唯一图标，不另做简化版或第二套图标：16px 帧由 1024 PNG 等比 LANCZOS
-    降采样（保持大图标 Y/b 原字形）给标题栏 ICON_SMALL 1:1 显示，24px 帧同理给
-    ICON_BIG（Windows 11 100% 缩放任务栏命中尺寸）1:1 显示。直接从同目录 exe 的
-    RT_ICON 读原像素，脱离图标交付包也生效。
+    全场景唯一图标，不另做简化版或第二套图标：16px 帧（定稿 ICO 自带，源自
+    YBScribe-1024.png 等比 LANCZOS 降采样，与大图标同字形）给标题栏 ICON_SMALL
+    1:1 显示，24px 帧给 ICON_BIG（Windows 11 100% 缩放任务栏命中尺寸）1:1 显示。
+    直接从同目录 exe 的 RT_ICON 读原像素，脱离图标交付包也生效。
     """
     try:
         import ctypes
