@@ -27,7 +27,7 @@ CONFIG_FILE = os.path.join(BASE, "运行环境", "配置.json")
 QUEUE_LIMIT = 10          # 同时未完成（等待中 + 进行中）的任务上限
 MAX_PARALLEL = 2          # 队列内最多同时并行处理的任务数（2 条更保守，降低 YouTube 风控概率）
 _YTDLP_VER_CACHE = {"text": "", "ts": 0.0}   # yt-dlp 版本号缓存，避免切设置页同步起子进程卡界面
-# 图标 v0.64 B 定稿：只读引用交付包内 .ico，不复制、不改色、不重画
+# 图标 v0.65 最终定稿：全场景唯一图标，只读引用交付包内 .ico，不复制、不改色、不重画
 FINAL_ICON = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
               r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
 
@@ -117,12 +117,11 @@ def run_anim(win, slot, dur, apply, on_done=None):
 
 
 def apply_exact_window_icon(win):
-    """窗口图标精确用 YBScribe.exe 内嵌 24px/32px 帧，绕开 Tk iconbitmap 取 16px 简化帧的问题。
+    """窗口图标直接取 YBScribe.exe 内嵌 v0.65 定稿 .ico 的 16px / 24px 帧。
 
-    Tk 的 root.iconbitmap(.ico) 会把 ICO 内 16px 独立简化稿当作窗口 HICON，任务栏
-    显示的是放大后的粗体 Y/b 与粗电视，与桌面 32/48px 定稿风格割裂。这里直接从
-    同目录 exe 的 RT_ICON 读 24px（任务栏校准帧）与 32px（大图标）DIB，生成 HICON
-    分别设为 ICON_SMALL / ICON_BIG；脱离图标交付包也能跨机生效。
+    全场景唯一图标，不另做简化版或第二套图标：16px 帧（定稿自带整数像素校准）
+    给标题栏 ICON_SMALL 1:1 显示，24px 帧给 ICON_BIG（Windows 11 100% 缩放任务栏
+    命中尺寸）1:1 显示。直接从同目录 exe 的 RT_ICON 读原像素，脱离图标交付包也生效。
     """
     try:
         import ctypes
@@ -176,7 +175,7 @@ def apply_exact_window_icon(win):
         hwnd = int(win.frame(), 16)
         if not hwnd:
             return
-        for wparam, size in ((0, 24), (1, 32)):  # ICON_SMALL=0, ICON_BIG=1
+        for wparam, size in ((0, 16), (1, 24)):  # ICON_SMALL=0(标题栏), ICON_BIG=1(任务栏)
             rid = frames.get(size)
             if rid is None:
                 continue
@@ -192,53 +191,6 @@ def apply_exact_window_icon(win):
             hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, size, size, 0)
             if hicon:
                 u32.SendMessageW(hwnd, 0x0080, wparam, hicon)  # WM_SETICON
-    except Exception:
-        pass
-
-
-# 标题栏左上角 16px 完整定稿小图标（「最左边」版本）：
-# 用户拍板要完整构图（播放三角 + B站 TV + 白 Y + 蓝 b + 中缝箭头），与任务栏小图标
-# 同源同观感。直接取 v0.64 B 定稿 ICO 自带的 16x16 帧（图标设计流程亲手调过的
-# 16px 完整缩印，256px 帧逐元素同源），原像素打包为 32bpp BGRA DIB（40 字节
-# BITMAPINFOHEADER + 自底向底像素 + 全 0 AND mask），zlib 压缩 base64 固化，
-# CreateIconFromResourceEx 原生提交 HICON，标题栏 1:1 显示、零缩放零重绘。
-# 只替换 ICON_SMALL，不改定稿 ICO/侧栏大图标/任务栏/Alt+Tab。
-_TITLE_BADGE_DIB_B64 = (
-    "eNqtkz1IAmEYxy9ocGhwEJImhwahxcCgQUgagiDIsaFBqCloLsKhQWhxbAgOgoigMjAqsi+QMLCw"
-    "oe+QUkwtKUutLKsj/t3zXmd36rXUA//jvYfn93zde2aO4/SiTKJq2JPj7LVcFQMvCo2NgNMpid5J"
-    "NhuQ3x/DZ/IYQnwPhSMeH7Ege//WphxLnGyyz+sFrhabWOxtoBeRaY4pLvreIkvMr8UbjYAggMW/"
-    "ns0iudKKm40uxLwNzJdYav6Vd7ulM8USl1huQXZ3hOWRfUp+ePiHp9qkUAiIztfj/XILcZ+51D+x"
-    "tA+Z1+uBTAbw+YBiEeB5KWcgANYvxUXnDKWzUhTn8Uh1e3oAv1+a22JR81S3Gk/fjeKpbl0d0N8v"
-    "5SJWyd9t95VmLq+vJSWvpf/gqW/atxb/er6AfNit0svpTIk3mYBcDnC5AJ2ukr/2t+P5cIKJ7vDT"
-    "wThu1jshiHdZ5mVLpwGrVc2nN7vxKP4HpJeTKdzvDCITHMD7xbqKD4cBu72yfmq1raL/67UOub5g"
-    "MAAOh/b8dG8fQkMoHE8y0Tkr6nv+Ucrx2/6pz/K9M1/qhOf+aF8jAfIM"
-)
-
-
-def apply_titlebar_badge(win):
-    """标题栏左上角放 16px 完整定稿小图标，任务栏与 Alt+Tab 仍用定稿图标。
-
-    取定稿 ICO 自带 16px 帧原像素（完整构图：三角/TV/Y/b/箭头），原生 16x16
-    DIB 提交 HICON，标题栏 1:1 显示；只替换 ICON_SMALL，ICON_BIG 仍是定稿
-    32px 帧；不改窗口样式、不碰客户区坐标。
-    """
-    try:
-        import ctypes
-        import zlib
-        from ctypes import wintypes
-
-        u32 = ctypes.windll.user32
-        u32.CreateIconFromResourceEx.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.BOOL,
-                                                  wintypes.DWORD, ctypes.c_int, ctypes.c_int, wintypes.UINT]
-        u32.CreateIconFromResourceEx.restype = wintypes.HICON
-        u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-        u32.SendMessageW.restype = wintypes.LPARAM
-
-        dib = zlib.decompress(base64.b64decode(_TITLE_BADGE_DIB_B64))
-        # 原生 16x16：标题栏 1:1 显示，避免二次缩放产生偏移与模糊
-        hicon = u32.CreateIconFromResourceEx(dib, len(dib), True, 0x00030000, 16, 16, 0)
-        if hicon:
-            u32.SendMessageW(int(win.frame(), 16), 0x0080, 0, hicon)  # WM_SETICON / ICON_SMALL
     except Exception:
         pass
 
@@ -312,10 +264,10 @@ def _dib_to_png(dib):
 
 
 def sidebar_icon_photo(size=128):
-    """侧栏大图标：只读取同目录 YBScribe.exe 内嵌定稿 128px 帧，原像素显示。
+    """侧栏大图标：只读取同目录 YBScribe.exe 内嵌 v0.65 定稿 128px 帧，原像素显示。
 
-    直接读 exe 资源而不是外部 .ico，脱离图标交付包仍是定稿原图；不重画、不改色、
-    不缩放，避免 16px 小图标四元素糊成一团。无 exe 或读取失败时返回 None 静默降级。
+    全场景唯一图标，不重画、不改色、不缩放；直接读 exe 资源而不是外部 .ico，
+    脱离图标交付包仍是定稿原图。无 exe 或读取失败时返回 None 静默降级。
     """
     try:
         import ctypes
@@ -892,14 +844,8 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("YB Scribe")
-        try:
-            if os.path.isfile(FINAL_ICON):
-                self.root.iconbitmap(FINAL_ICON)
-        except tk.TclError:
-            pass  # 脱离同机交付包时保持静默降级，exe 内嵌图标仍生效
         center_on_screen(self.root, 1060, 780)
         apply_exact_window_icon(self.root)
-        apply_titlebar_badge(self.root)
         apply_native_dark_caption(self.root)
         self.root.minsize(900, 620)
         self.root.configure(bg=C["bg"])
