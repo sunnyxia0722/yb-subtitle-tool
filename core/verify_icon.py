@@ -13,6 +13,7 @@
   python core/verify_icon.py <exe_path> [...]   # 校验指定 exe
 被 pack.py 在打包收尾调用，校验 ZIP 内最终 exe；失败则阻断交付。
 """
+import base64
 import ctypes
 import os
 import struct
@@ -28,6 +29,7 @@ ROOT = os.path.dirname(HERE)
 FINAL_ICO = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
              r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
 SIZES = (16, 24, 32, 48, 64, 128, 256)
+SIDEBAR_128_B64 = os.path.join(HERE, "final_icon_128.b64")
 
 
 def read_final_ico(path=FINAL_ICO):
@@ -207,8 +209,27 @@ def verify_exe(exe_path, final_png=None):
     return ok, lines
 
 
+def verify_sidebar_128(final_png=None):
+    """软件侧栏 128px 只读兜底帧必须与定稿 ICO 128px 帧逐字节一致。
+
+    防止有人改回 tk.PhotoImage.subsample（每 8 像素抽 1 点的近邻抽样，Y/b 斜边出锯齿）。
+    """
+    if final_png is None:
+        final_png = read_final_ico()
+    try:
+        with open(SIDEBAR_128_B64, "r", encoding="utf-8") as f:
+            b64 = "".join(line.strip() for line in f
+                          if line.strip() and not line.lstrip().startswith("#"))
+        got = base64.b64decode(b64)
+    except (OSError, ValueError) as e:
+        return False, ["侧栏 128px 兜底帧读取失败：%s" % e]
+    if got != final_png[128]:
+        return False, ["  128px sidebar_png_match_final=False（与定稿 ICO 128px 帧不一致）"]
+    return True, ["  128px sidebar_png_match_final=True（逐字节一致）"]
+
+
 def verify_zip(zip_path, entry="字幕工具-绿色版/YBScribe.exe"):
-    """从最终 ZIP 中取 exe 做同样核验，不落盘到项目目录。"""
+    """从最终 ZIP 中取 exe 做同样核验，并核对侧栏 128px 兜底帧；不落盘到项目目录。"""
     with zipfile.ZipFile(zip_path) as z:
         if entry not in z.namelist():
             return False, ["ZIP 内缺少 " + entry]
@@ -217,10 +238,13 @@ def verify_zip(zip_path, entry="字幕工具-绿色版/YBScribe.exe"):
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        return verify_exe(tmp)
+        ok, lines = verify_exe(tmp)
     finally:
         if os.path.isfile(tmp):
             os.remove(tmp)
+    sb_ok, sb_lines = verify_sidebar_128()
+    lines.extend(sb_lines)
+    return ok and sb_ok, lines
 
 
 def main():
@@ -239,9 +263,14 @@ def main():
         print("\n".join(lines))
         print("  RESULT:", "PASS" if ok else "FAIL")
         all_ok = all_ok and ok
+    sb_ok, sb_lines = verify_sidebar_128(final_png)
+    print("VERIFY_SIDEBAR_128")
+    print("\n".join(sb_lines))
+    print("  RESULT:", "PASS" if sb_ok else "FAIL")
+    all_ok = all_ok and sb_ok
     if not all_ok:
-        raise SystemExit("图标防错门禁未通过：exe 内嵌图标与定稿不一致，禁止交付。")
-    print("图标防错门禁：%d 帧全匹配" % len(SIZES))
+        raise SystemExit("图标防错门禁未通过：exe 内嵌图标或侧栏 128px 帧与定稿不一致，禁止交付。")
+    print("图标防错门禁：%d 帧全匹配 + 侧栏 128px 逐字节一致" % len(SIZES))
 
 
 if __name__ == "__main__":

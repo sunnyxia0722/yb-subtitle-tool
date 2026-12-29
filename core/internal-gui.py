@@ -33,6 +33,8 @@ FINAL_ICON = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
               r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe.ico")
 FINAL_ICON_1024 = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
                    r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe-1024.png")
+FINAL_ICON_128 = (r"D:\MySoftware\WorkBuddy\2026-12-27-05-05-13"
+                  r"\YB Scribe-图标\当前版本\交付包\图标\YBScribe-128.png")
 
 # 加载总控模块（文件名带连字符，须用 importlib）
 import importlib.util
@@ -268,71 +270,33 @@ def _dib_to_png(dib):
 
 
 def sidebar_icon_photo(size=128):
-    """侧栏 >=64px 大图标：按《高清使用位置表》只读 YBScribe-1024.png 超清原图。
+    """侧栏大图标：直接用交付包 128px 抗锯齿帧（与定稿 ICO 128px 帧逐字节一致）。
 
-    1024x1024 RGBA 由 Tk 8.6 原生 PNG 解码后整比 subsample 降采样到 128px
-    （源图 8 倍超采样且边缘平滑，不依赖 PIL、不复制图标文件、不做最近邻放大）。
-    脱离图标交付包时兜底读同目录 YBScribe.exe 内嵌定稿 128px 帧原像素，不拉大小帧。
+    Tk 8.6 的 PhotoImage.subsample 是「每 8 像素抽 1 点」的近邻抽样，会把 1024
+    母版的 Y/b 斜边抽成锯齿；交付包 128px 帧由 1024 PNG 经 LANCZOS 降采样生成，
+    1:1 显示即超清抗锯齿，且运行期不依赖 PIL。
+    脱离图标交付包时读 core/final_icon_128.b64（同一权威帧逐字节只读副本）。
     """
+    if size != 128:
+        return None
+    png = None
     try:
-        if os.path.isfile(FINAL_ICON_1024):
-            src = tk.PhotoImage(file=FINAL_ICON_1024)
-            step = 1024 // size
-            if step >= 1 and 1024 % size == 0:
-                photo = src.subsample(step, step)
-                photo._hd_source = src  # 保持源图引用，防止 Tk 提前回收
-                return photo
-    except tk.TclError:
+        if os.path.isfile(FINAL_ICON_128):
+            with open(FINAL_ICON_128, "rb") as f:
+                png = f.read()
+    except OSError:
         pass
-    try:
-        import ctypes
-        import struct
-        from ctypes import wintypes
-
-        exe = os.path.join(BASE, "YBScribe.exe")
-        if not os.path.isfile(exe):
-            return None
-        k32 = ctypes.windll.kernel32
-        k32.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
-        k32.LoadLibraryExW.restype = wintypes.HMODULE
-        k32.FreeLibrary.argtypes = [wintypes.HMODULE]
-        k32.FindResourceW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
-        k32.FindResourceW.restype = wintypes.HANDLE
-        k32.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
-        k32.LoadResource.restype = wintypes.HGLOBAL
-        k32.LockResource.argtypes = [wintypes.HGLOBAL]
-        k32.LockResource.restype = ctypes.c_void_p
-        k32.SizeofResource.argtypes = [wintypes.HMODULE, wintypes.HRSRC]
-        k32.SizeofResource.restype = wintypes.DWORD
-
-        def _res(h, rid, rtype):
-            hr = k32.FindResourceW(h, ctypes.c_void_p(rid), ctypes.c_void_p(rtype))
-            if not hr:
-                return None
-            hg = k32.LoadResource(h, hr)
-            return ctypes.string_at(k32.LockResource(hg), k32.SizeofResource(h, hr))
-
-        h = k32.LoadLibraryExW(exe, None, 0x00000002)  # LOAD_LIBRARY_AS_DATAFILE
-        if not h:
-            return None
+    if not png:
         try:
-            grp = _res(h, 1, 14)  # RT_GROUP_ICON
-            if not grp:
-                return None
-            frames = {}
-            cnt = struct.unpack_from("<H", grp, 4)[0]
-            for i in range(cnt):
-                w, hh, cc, rs, pl, bpp, sz, eid = struct.unpack_from("<BBBBHHIH", grp, 6 + 14 * i)
-                frames[w or 256] = eid
-            rid = frames.get(size)
-            if rid is None:
-                return None
-            dib = _res(h, rid, 3)  # RT_ICON
-        finally:
-            k32.FreeLibrary(h)
-        png = _dib_to_png(dib) if dib else None
-        return tk.PhotoImage(data=png) if png else None
-    except Exception:
+            with open(os.path.join(CORE, "final_icon_128.b64"), "r", encoding="utf-8") as f:
+                b64 = "".join(line.strip() for line in f
+                              if line.strip() and not line.lstrip().startswith("#"))
+            png = base64.b64decode(b64)
+        except (OSError, ValueError):
+            return None
+    try:
+        return tk.PhotoImage(data=base64.b64encode(png))
+    except tk.TclError:
         return None
 
 
@@ -968,17 +932,15 @@ class App:
         side.pack_propagate(False)
 
         head = tk.Frame(side, bg=C["sidebar"])
-        head.pack(fill="x", pady=(0, 12))
+        head.pack(fill="x", pady=(0, 8))
         self.side_icon = sidebar_icon_photo(128)
         if self.side_icon is not None:
             tk.Label(head, image=self.side_icon, bg=C["sidebar"],
                      bd=0, padx=0, pady=0).pack(anchor="w", padx=(SIDE_LEFT, 0))
-        tk.Label(head, text="YB Scribe", font=(FONT, 16, "bold"),
-                 bg=C["sidebar"], fg="#FFFFFF", bd=0, padx=0, pady=0
-                 ).pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(8, 0))
+        # 侧栏不再重复写「YB Scribe」（标题栏已有），副标题紧贴图标下沿，导航整体上移约两行
         tk.Label(head, text="YouTube / B站 文字稿", font=(FONT, 9),
                  bg=C["sidebar"], fg="#94A3B8", bd=0, padx=0, pady=0
-                 ).pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(4, 0))
+                 ).pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(10, 0))
 
         self.nav = {}
         for key, icon in (("抓字幕", "●  一键抓字幕"), ("Cookie", "●  Cookie 设置"),
