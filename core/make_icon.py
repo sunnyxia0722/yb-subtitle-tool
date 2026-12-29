@@ -106,6 +106,21 @@ def inject(exe_path, images):
         if not k32.EndUpdateResourceW(h, 0):
             raise OSError("EndUpdateResourceW failed")
     print("ICON_INJECTED:", exe_path)
+    notify_shell_icon_refresh(exe_path)
+
+
+def notify_shell_icon_refresh(exe_path):
+    """覆盖 exe 后通知 Shell 失效该文件图标缓存，避免资源管理器「详细信息/小图标」残留旧 16px 帧。"""
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.SHChangeNotify.argtypes = [ctypes.c_long, ctypes.c_uint,
+                                           ctypes.c_void_p, ctypes.c_void_p]
+        SHCNE_UPDATEITEM = 0x00002000
+        SHCNF_PATHW = 0x0005
+        shell32.SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW,
+                               ctypes.c_wchar_p(os.path.abspath(exe_path)), None)
+    except Exception:
+        pass  # 非破坏性通知，失败不影响注入结果
 
 
 def main():
