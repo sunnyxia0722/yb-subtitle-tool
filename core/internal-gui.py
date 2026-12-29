@@ -822,7 +822,8 @@ class LogTee:
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("YB Scribe")
+        # 标题栏原生深色标题：软件名 + 一句话简介（侧栏不再重复写平台与用途）
+        self.root.title("YB Scribe · YouTube / B站 字幕与音频批量抓取")
         center_on_screen(self.root, 1060, 780)
         apply_exact_window_icon(self.root)
         apply_native_dark_caption(self.root)
@@ -937,21 +938,17 @@ class App:
         if self.side_icon is not None:
             tk.Label(head, image=self.side_icon, bg=C["sidebar"],
                      bd=0, padx=0, pady=0).pack(anchor="w", padx=(SIDE_LEFT, 0))
-        # 侧栏不再重复写「YB Scribe」（标题栏已有），副标题紧贴图标下沿，导航整体上移约两行
-        tk.Label(head, text="YouTube / B站 文字稿", font=(FONT, 9),
-                 bg=C["sidebar"], fg="#94A3B8", bd=0, padx=0, pady=0
-                 ).pack(anchor="w", padx=(SIDE_LEFT, 0), pady=(10, 0))
-
+        # 平台与用途已写在标题栏，侧栏图标下方直接进入导航；导航项统一 30px 单行高、行间 4px
         self.nav = {}
-        for key, icon in (("抓字幕", "●  一键抓字幕"), ("Cookie", "●  Cookie 设置"),
-                          ("字幕目录", "●  字幕目录"), ("歌词对齐", "●  歌词时间轴对齐"),
-                          ("设置", "●  设置")):
-            f = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=42)
+        for key, label in (("抓字幕", "一键抓字幕"), ("Cookie", "Cookie 设置"),
+                           ("字幕目录", "字幕目录"), ("歌词对齐", "歌词时间轴对齐"),
+                           ("设置", "设置")):
+            f = tk.Frame(side, bg=C["sidebar"], cursor="hand2", height=30)
             f.pack(fill="x", padx=SIDE_LEFT, pady=2)
             f.pack_propagate(False)
-            lb = tk.Label(f, text=icon, font=(FONT, 10), bg=C["sidebar"],
+            lb = tk.Label(f, text=label, font=(FONT, 10), bg=C["sidebar"],
                           fg=C["side_text"], anchor="w", bd=0, padx=0, pady=0)
-            lb.pack(fill="both", padx=(0, SIDE_LEFT))
+            lb.pack(fill="both", padx=(8, SIDE_LEFT))
             for w in (f, lb):
                 w.bind("<Button-1>", lambda e, k=key: self.show_page(k))
             self.nav[key] = (f, lb)
